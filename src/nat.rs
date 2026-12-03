@@ -9,9 +9,6 @@ use anyhow::Result;
 
 use crate::{diagnostics, wire};
 
-const RENDEZVOUS_HOST: &str = "x96.tail5c3946.ts.net";
-const RENDEZVOUS_PORT: u16 = 10000;
-const RENDEZVOUS_PATH: &str = "/pacecast";
 const STUN_SERVERS: [&str; 3] = [
     "stun.l.google.com:19302",
     "stun1.l.google.com:19302",
@@ -20,38 +17,46 @@ const STUN_SERVERS: [&str; 3] = [
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const HELLO_BODY: &[u8] = b"H";
 
-/// Публічна адреса цього сокета, яку бачить інтернет. Сокет має бути ще не підключений.
-pub fn stun(socket: &UdpSocket) -> Option<SocketAddr> {
-    let previous = socket.read_timeout().ok().flatten();
-    let result = stun_inner(socket);
-    let _ = socket.set_read_timeout(previous);
-    result
+/// Неблокуючий STUN-зонд на спільному UDP-сокеті (без затримки старту та без втрати пакетів).
+pub struct StunProbe {
+    tx: [u8; 12],
+    done: bool,
 }
 
-fn stun_inner(socket: &UdpSocket) -> Option<SocketAddr> {
-    let mut request = [0u8; 20];
-    request[1] = 1;
-    request[4..8].copy_from_slice(&COOKIE);
-    request[8..20].copy_from_slice(&wire::random::<12>().ok()?);
-    let mut sent = 0;
-    for server in STUN_SERVERS {
-        if let Some(address) = server.to_socket_addrs().ok().and_then(|mut a| a.find(SocketAddr::is_ipv4)) {
-            sent += socket.send_to(&request, address).is_ok() as u32;
+impl StunProbe {
+    pub fn spawn(socket: &UdpSocket) -> Self {
+        let tx = wire::random::<12>().unwrap_or([0x5A; 12]);
+        if let Ok(clone) = socket.try_clone() {
+            thread::spawn(move || {
+                let mut request = [0u8; 20];
+                request[1] = 1;
+                request[4..8].copy_from_slice(&COOKIE);
+                request[8..20].copy_from_slice(&tx);
+                for server in STUN_SERVERS {
+                    if let Ok(addrs) = server.to_socket_addrs() {
+                        for address in addrs.filter(SocketAddr::is_ipv4) {
+                            let _ = clone.send_to(&request, address);
+                            break;
+                        }
+                    }
+                }
+            });
         }
+        Self { tx, done: false }
     }
-    if sent == 0 {
-        return None;
+
+    pub fn is_stun_packet(packet: &[u8]) -> bool {
+        packet.len() >= 20 && packet[4..8] == COOKIE
     }
-    let deadline = Instant::now() + Duration::from_millis(900);
-    let mut buffer = [0u8; 512];
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).ok()?;
-        let Ok((size, _)) = socket.recv_from(&mut buffer) else { break };
-        if let Some(address) = parse_stun(&buffer[..size], &request[8..20]) {
-            return Some(address);
+
+    pub fn inspect(&mut self, packet: &[u8]) -> Option<SocketAddr> {
+        if self.done {
+            return None;
         }
+        let addr = parse_stun(packet, &self.tx)?;
+        self.done = true;
+        Some(addr)
     }
-    None
 }
 
 fn parse_stun(packet: &[u8], transaction: &[u8]) -> Option<SocketAddr> {
@@ -86,8 +91,78 @@ fn parse_stun(packet: &[u8], transaction: &[u8]) -> Option<SocketAddr> {
     plain
 }
 
+include!(concat!(env!("OUT_DIR"), "/rendezvous_cfg.rs"));
+
+fn deobfuscate(mask: &[u8], enc: &[u8]) -> String {
+    let mask = std::hint::black_box(mask);
+    let enc = std::hint::black_box(enc);
+    let bytes: Vec<u8> = enc.iter().zip(mask).map(|(b, m)| b ^ m).collect();
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+struct Endpoint {
+    host: String,
+    port: u16,
+    prefix: String,
+    token: String,
+}
+
+fn parse_endpoint(raw: &str, token: String) -> Option<Endpoint> {
+    let value = raw.trim().trim_start_matches("https://");
+    if value.is_empty() {
+        return None;
+    }
+    let (authority, path) = value.find('/').map_or((value, ""), |at| value.split_at(at));
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (authority, 443),
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(Endpoint {
+        host: host.to_owned(),
+        port,
+        prefix: path.trim_end_matches('/').to_owned(),
+        token,
+    })
+}
+
+/// Адреса сервісу обміну й токен обфусковані під час збірки (PACECAST_RENDEZVOUS, PACECAST_TOKEN)
+/// або можуть бути перевизначені файлом `rendezvous.txt` поруч із програмою (1-й рядок URL, 2-й токен).
+fn endpoint() -> Option<&'static Endpoint> {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<Option<Endpoint>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        if let Some(file) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("rendezvous.txt")))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+        {
+            let mut lines = file.lines().map(str::trim).filter(|line| !line.is_empty());
+            if let Some(url) = lines.next() {
+                let token = lines.next().unwrap_or_default().to_owned();
+                if let Some(cfg) = parse_endpoint(url, token) {
+                    return Some(cfg);
+                }
+            }
+        }
+        parse_endpoint(
+            &deobfuscate(RV_EP_MASK, RV_EP_ENC),
+            deobfuscate(RV_TK_MASK, RV_TK_ENC),
+        )
+    })
+    .as_ref()
+}
+
 fn request(path: &str) -> Option<(u32, String)> {
-    crate::update::fetch_text(RENDEZVOUS_HOST, RENDEZVOUS_PORT, &format!("{RENDEZVOUS_PATH}{path}")).ok()
+    let cfg = endpoint()?;
+    let headers = if cfg.token.is_empty() {
+        String::new()
+    } else {
+        format!("X-PaceCast-Token: {}\r\n", cfg.token)
+    };
+    crate::update::fetch_text(&cfg.host, cfg.port, &format!("{}{path}", cfg.prefix), &headers).ok()
 }
 
 /// Фоновий обмін адресами: публікує нашу публічну адресу й шукає адресу співрозмовника.
@@ -98,6 +173,9 @@ pub struct Rendezvous {
 
 impl Rendezvous {
     pub fn start(room: String, role: &'static str, public: SocketAddr) -> Self {
+        if endpoint().is_none() {
+            return Self { peer: Arc::new(Mutex::new(None)), stop: Arc::new(AtomicBool::new(true)) };
+        }
         let peer = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         thread::spawn({
@@ -148,28 +226,42 @@ pub fn hello(sealer: &mut wire::Sealer, socket: &UdpSocket, target: SocketAddr) 
 pub fn connect_peer(
     direct: SocketAddr,
     secret: &wire::Secret,
-    id: wire::StreamId,
     running: &dyn Fn() -> bool,
     status: &dyn Fn(String),
 ) -> Result<UdpSocket> {
     let socket = wire::sender_socket()?;
     status("Шукаю шлях до глядача…".into());
-    let public = stun(&socket);
-    diagnostics::info!("nat.stun", "streamer public={public:?}");
-    let exchange = public.map(|public| Rendezvous::start(wire::room(secret), "s", public));
-    let mut sealer = wire::Sealer::new(secret, id, wire::HELLO);
+    let hello_id: wire::StreamId = wire::random()?;
+    let mut sealer = wire::Sealer::new(secret, hello_id, wire::HELLO);
     let mut openers: Vec<(wire::StreamId, wire::Opener)> = Vec::new();
-    socket.set_read_timeout(Some(Duration::from_millis(80)))?;
+    let mut probe = None::<StunProbe>;
+    let mut exchange = None::<Rendezvous>;
+    socket.set_read_timeout(Some(Duration::from_millis(25)))?;
     let started = Instant::now();
+    let mut last_send = Instant::now() - Duration::from_secs(1);
     let mut buffer = [0u8; wire::MAX_PACKET + 1];
     while running() && started.elapsed() < Duration::from_secs(12) {
-        hello(&mut sealer, &socket, direct);
-        let found = exchange.as_ref().and_then(Rendezvous::peer);
-        if let Some(address) = found.filter(|address| *address != direct) {
-            hello(&mut sealer, &socket, address);
+        if probe.is_none() && !direct.ip().is_loopback() && started.elapsed() >= Duration::from_millis(25) {
+            probe = Some(StunProbe::spawn(&socket));
+            socket.set_read_timeout(Some(Duration::from_millis(80)))?;
+        }
+        if last_send.elapsed() >= Duration::from_millis(80) {
+            last_send = Instant::now();
+            hello(&mut sealer, &socket, direct);
+            let found = exchange.as_ref().and_then(Rendezvous::peer);
+            if let Some(address) = found.filter(|address| *address != direct) {
+                hello(&mut sealer, &socket, address);
+            }
         }
         let Ok((size, source)) = socket.recv_from(&mut buffer) else { continue };
         let packet = &mut buffer[..size];
+        if StunProbe::is_stun_packet(packet) {
+            if let Some(public) = probe.as_mut().and_then(|p| p.inspect(packet)) {
+                diagnostics::info!("nat.stun", "streamer public={public}");
+                exchange = Some(Rendezvous::start(wire::room(secret), "s", public));
+            }
+            continue;
+        }
         let Some(peer_id) = wire::packet_id(packet) else { continue };
         let position = match openers.iter().position(|(known, _)| *known == peer_id) {
             Some(position) => position,
@@ -193,15 +285,42 @@ pub fn connect_peer(
     Ok(socket)
 }
 
-/// Глядач: публікує адресу, пробиває NAT назустріч стрімеру. Повертає обмін адресами.
-pub fn viewer_setup(socket: &UdpSocket, secret: &wire::Secret) -> Option<Rendezvous> {
-    let public = stun(socket);
-    diagnostics::info!("nat.stun", "viewer public={public:?}");
-    public.map(|public| Rendezvous::start(wire::room(secret), "v", public))
+/// Перевіряє вхідний HELLO без зміни стану відеопотоку глядача.
+pub fn verify_hello(
+    packet: &mut [u8],
+    secret: &wire::Secret,
+    openers: &mut Vec<(wire::StreamId, wire::Opener)>,
+) -> bool {
+    if packet.get(18).copied() != Some(wire::HELLO) {
+        return false;
+    }
+    let Some(id) = wire::packet_id(packet) else {
+        return false;
+    };
+    let pos = match openers.iter().position(|(known, _)| *known == id) {
+        Some(pos) => pos,
+        None => {
+            if openers.len() >= 16 {
+                openers.remove(0);
+            }
+            openers.push((id, wire::Opener::new(secret, &id)));
+            openers.len() - 1
+        }
+    };
+    matches!(openers[pos].1.open(packet), Some((wire::HELLO, _, _)))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_custom_and_obfuscated_endpoints() {
+        let cfg = parse_endpoint("https://example.ts.net:10000/pacecast/", "sec".into()).unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.port, cfg.prefix.as_str(), cfg.token.as_str()), ("example.ts.net", 10000, "/pacecast", "sec"));
+        let cfg2 = parse_endpoint("relay.example.com", String::new()).unwrap();
+        assert_eq!((cfg2.host.as_str(), cfg2.port, cfg2.prefix.as_str()), ("relay.example.com", 443, ""));
+        assert!(parse_endpoint("", String::new()).is_none());
+    }
 
     #[test]
     fn parses_xor_mapped_address() {
@@ -237,7 +356,7 @@ mod tests {
                 }
             }
         });
-        let socket = connect_peer(direct, &secret, [2; 14], &|| true, &|_| {}).unwrap();
+        let socket = connect_peer(direct, &secret, &|| true, &|_| {}).unwrap();
         assert_eq!(socket.peer_addr().unwrap(), direct);
         stop.store(true, Relaxed);
         echo.join().unwrap();

@@ -4,6 +4,8 @@
 Відео через цей сервіс НЕ проходить. Він зберігає лише пари "кімната -> адреса" на 5 хвилин.
 Запуск: python3 server.py [порт=8093]
 """
+import hmac
+import os
 import re
 import sys
 import threading
@@ -13,11 +15,28 @@ from urllib.parse import parse_qs, urlparse
 
 TTL = 300
 MAX_ROOMS = 5000
+RATE_WINDOW = 10.0
+RATE_LIMIT = 80
 PREFIXES = ("/pacecast",)
 ROOM = re.compile(r"^[A-Za-z0-9_-]{8,48}$")
 ADDR = re.compile(r"^(\d{1,3}\.){3}\d{1,3}:\d{1,5}$")
+
+
+def load_token():
+    value = os.environ.get("PACECAST_TOKEN", "").strip()
+    if not value:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "token")) as handle:
+                value = handle.read().strip()
+        except OSError:
+            pass
+    return value
+
+
+TOKEN = load_token()
 lock = threading.Lock()
 rooms = {}  # room -> {role: (addr, expires)}
+rates = {}  # ip -> [count, reset_at]
 
 
 def valid_addr(value):
@@ -25,6 +44,18 @@ def valid_addr(value):
         return False
     ip, port = value.rsplit(":", 1)
     return all(int(p) < 256 for p in ip.split(".")) and 0 < int(port) < 65536
+
+
+def allow_ip(ip, now):
+    entry = rates.get(ip)
+    if not entry or entry[1] <= now:
+        if len(rates) > 4096:
+            for key in [k for k, (_, exp) in rates.items() if exp <= now]:
+                del rates[key]
+        rates[ip] = [1, now + RATE_WINDOW]
+        return True
+    entry[0] += 1
+    return entry[0] <= RATE_LIMIT
 
 
 def sweep(now):
@@ -54,10 +85,17 @@ class Handler(BaseHTTPRequestHandler):
         one = lambda key: (query.get(key) or [""])[0]
         if path in ("/", "/health", "/v1/health"):
             return self.reply(200, "OK")
+        now = time.time()
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        client_ip = (forwarded.split(",")[0].strip() if forwarded else "") or self.client_address[0]
+        with lock:
+            if not allow_ip(client_ip, now):
+                return self.reply(429, "too many requests")
+        if TOKEN and not hmac.compare_digest(self.headers.get("X-PaceCast-Token", "").encode(), TOKEN.encode()):
+            return self.reply(403, "forbidden")
         room, role = one("room"), one("role")
         if path not in ("/v1/put", "/v1/get") or not ROOM.match(room) or role not in ("s", "v"):
             return self.reply(400, "bad request")
-        now = time.time()
         with lock:
             sweep(now)
             if path == "/v1/put":

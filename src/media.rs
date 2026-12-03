@@ -452,7 +452,12 @@ fn embedded_ffmpeg() -> Option<std::path::PathBuf> {
                 let ready = std::fs::metadata(&target).is_ok_and(|meta| meta.len() == size);
                 if !ready {
                     let temporary = directory.join(format!("ffmpeg-{}.tmp", std::process::id()));
-                    let raw = miniz_oxide::inflate::decompress_to_vec(&EMBEDDED_FFMPEG[8..]).ok()?;
+                    let mut raw = Vec::with_capacity(size as usize);
+                    lzma_rs::xz_decompress(
+                        &mut std::io::Cursor::new(&EMBEDDED_FFMPEG[8..]),
+                        &mut raw,
+                    )
+                    .ok()?;
                     std::fs::write(&temporary, raw).ok()?;
                     if std::fs::rename(&temporary, &target).is_err() {
                         let _ = std::fs::remove_file(&temporary);
@@ -867,7 +872,6 @@ pub fn start_sender(
             let socket = match crate::nat::connect_peer(
                 destination,
                 &secret,
-                id,
                 &|| state.running.load(Relaxed),
                 &|message| state.set_status(message),
             ) {
@@ -1351,11 +1355,13 @@ pub fn start_receiver(
                 *stats = ReceiveStats::default();
                 previous_frames = current;
             };
-            let exchange = crate::nat::viewer_setup(&socket, &secret);
+            let mut stun_probe = crate::nat::StunProbe::spawn(&socket);
+            let mut exchange = None::<crate::nat::Rendezvous>;
+            let mut hello_openers = Vec::new();
             let mut hello_sealer =
                 wire::Sealer::new(&secret, wire::random().unwrap_or([7; 14]), wire::HELLO);
-            let mut last_hello = Instant::now();
-            let mut last_punch = Instant::now();
+            let mut last_hello = Instant::now() - Duration::from_secs(1);
+            let mut last_punch = Instant::now() - Duration::from_secs(1);
             while state.running.load(Relaxed) {
                 if last_punch.elapsed() >= Duration::from_millis(250) {
                     last_punch = Instant::now();
@@ -1463,17 +1469,34 @@ pub fn start_receiver(
                 stats.packets += 1;
                 stats.bytes += len as u64;
                 let bytes = &mut packet[..len];
+                if crate::nat::StunProbe::is_stun_packet(bytes) {
+                    if let Some(public) = stun_probe.inspect(bytes) {
+                        diagnostics::info!("nat.stun", "viewer public={public}");
+                        exchange = Some(crate::nat::Rendezvous::start(
+                            wire::room(&secret),
+                            "v",
+                            public,
+                        ));
+                    }
+                    continue;
+                }
+                if crate::nat::verify_hello(bytes, &secret, &mut hello_openers) {
+                    if last_hello.elapsed() >= Duration::from_millis(25) {
+                        last_hello = Instant::now();
+                        crate::nat::hello(&mut hello_sealer, &socket, address);
+                    }
+                    continue;
+                }
                 let Some(id) = wire::packet_id(bytes) else {
                     stats.invalid += 1;
                     continue;
                 };
-                let same_peer = peer
-                    .as_ref()
-                    .is_some_and(|(ip, stream, _, _)| *ip == address && *stream == id);
+                let same_peer = peer.as_ref().is_some_and(|(_, stream, _, _)| *stream == id);
                 let decoded = if same_peer {
-                    let (_, _, opener, seen) = peer.as_mut().unwrap();
+                    let (ip, _, opener, seen) = peer.as_mut().unwrap();
                     let decoded = opener.open(bytes);
                     if decoded.is_some() {
+                        *ip = address;
                         *seen = Instant::now();
                     }
                     decoded
@@ -1517,12 +1540,6 @@ pub fn start_receiver(
                         buffer[..data.len()].copy_from_slice(data);
                         if send_audio.try_send((buffer, data.len())).is_err() {
                             stats.audio_dropped += 1;
-                        }
-                    }
-                    Some((wire::HELLO, _, _)) => {
-                        if last_hello.elapsed() >= Duration::from_millis(100) {
-                            last_hello = Instant::now();
-                            crate::nat::hello(&mut hello_sealer, &socket, address);
                         }
                     }
                     None => stats.rejected += 1,

@@ -24,7 +24,7 @@ use crate::diagnostics;
 const REPOSITORY: &str = "shkbb/PaceCast";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ASSET_NAME: &str = "PaceCast.exe";
-const MAX_ASSET: usize = 32 * 1024 * 1024;
+const MAX_ASSET: usize = 256 * 1024 * 1024;
 const WORKER_ARG: &str = "--apply-pacecast-update";
 const TEMP_PREFIX: &str = ".pacecast-update-";
 
@@ -406,7 +406,7 @@ impl Http {
             if cancelled() {
                 return Ok(None);
             }
-            if start.elapsed() > Duration::from_secs(90) {
+            if start.elapsed() > Duration::from_secs(300) {
                 bail!("Час отримання оновлення вичерпано");
             }
             let mut read = 0;
@@ -433,8 +433,8 @@ impl Http {
 }
 
 /// Короткий HTTPS GET для сервісу обміну адресами.
-pub fn fetch_text(host: &str, port: u16, path: &str) -> Result<(u32, String)> {
-    let mut http = Http::get_on(host, port, path, "")?;
+pub fn fetch_text(host: &str, port: u16, path: &str, headers: &str) -> Result<(u32, String)> {
+    let mut http = Http::get_on(host, port, path, headers)?;
     let body = http.read(4096, || false)?.unwrap_or_default();
     Ok((http.status, String::from_utf8_lossy(&body).into_owned()))
 }

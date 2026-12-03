@@ -16,12 +16,15 @@ jobs:
       - name: Download FFmpeg to embed
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/8.1/ffmpeg-8.1-full_build.zip' -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
-          $exe = Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          curl.exe -fsSL 'https://github.com/GyanD/codexffmpeg/releases/download/8.1/ffmpeg-8.1-essentials_build.zip' -o ffmpeg.zip
+          tar.exe -xf ffmpeg.zip
+          $exe = Get-ChildItem ffmpeg-*-essentials_build -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           "PACECAST_FFMPEG=$($exe.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Verify release tag and test
         shell: pwsh
+        env:
+          PACECAST_RENDEZVOUS: ${{ secrets.PACECAST_RENDEZVOUS }}
+          PACECAST_TOKEN: ${{ secrets.PACECAST_TOKEN }}
         run: |
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object name -eq pacecast).version
@@ -29,6 +32,9 @@ jobs:
           cargo test --locked --release --target x86_64-pc-windows-msvc
       - name: Build and package
         shell: pwsh
+        env:
+          PACECAST_RENDEZVOUS: ${{ secrets.PACECAST_RENDEZVOUS }}
+          PACECAST_TOKEN: ${{ secrets.PACECAST_TOKEN }}
         run: |
           cargo build --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
