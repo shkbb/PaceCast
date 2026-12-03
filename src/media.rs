@@ -825,13 +825,25 @@ pub fn start_sender(
     diagnostics::info!("sender.start", "session={session} source={source} source_size={width}x{height} refresh_hz={} audio={audio_on} udp_port={}", screen.refresh, destination.port());
     check_ffmpeg().context("Перевірка FFmpeg для трансляції")?;
     screen.validate().context("Перевірка джерела захоплення")?;
-    let socket =
-        Arc::new(wire::sender(destination).context("Не вдалося налаштувати UDP для трансляції")?);
     let id = wire::random()?;
     let state = State::new(session, quality, audio_on, 100, "Запускаю захоплення…");
     let worker = thread::spawn({
         let state = Arc::clone(&state);
         move || {
+            let socket = match crate::nat::connect_peer(
+                destination,
+                &secret,
+                id,
+                &|| state.running.load(Relaxed),
+                &|message| state.set_status(message),
+            ) {
+                Ok(socket) => Arc::new(socket),
+                Err(error) => {
+                    state.set_status(format!("Не вдалося налаштувати UDP для трансляції. {error}"));
+                    return;
+                }
+            };
+            state.set_status("Запускаю захоплення…");
             let audio = thread::spawn({
                 let state = Arc::clone(&state);
                 let socket = Arc::clone(&socket);
@@ -1305,7 +1317,18 @@ pub fn start_receiver(
                 *stats = ReceiveStats::default();
                 previous_frames = current;
             };
+            let exchange = crate::nat::viewer_setup(&socket, &secret);
+            let mut hello_sealer =
+                wire::Sealer::new(&secret, wire::random().unwrap_or([7; 14]), wire::HELLO);
+            let mut last_hello = Instant::now();
+            let mut last_punch = Instant::now();
             while state.running.load(Relaxed) {
+                if last_punch.elapsed() >= Duration::from_millis(250) {
+                    last_punch = Instant::now();
+                    if let Some(peer) = exchange.as_ref().and_then(|exchange| exchange.peer()) {
+                        crate::nat::hello(&mut hello_sealer, &socket, peer);
+                    }
+                }
                 if period.elapsed() >= STATS_INTERVAL {
                     let (recovered, lost, late) = reasm.take_counts();
                     diagnostics::info!("receiver.fec", "session={session} recovered={recovered} lost={lost} late={late}");
@@ -1460,6 +1483,12 @@ pub fn start_receiver(
                         buffer[..data.len()].copy_from_slice(data);
                         if send_audio.try_send((buffer, data.len())).is_err() {
                             stats.audio_dropped += 1;
+                        }
+                    }
+                    Some((wire::HELLO, _, _)) => {
+                        if last_hello.elapsed() >= Duration::from_millis(100) {
+                            last_hello = Instant::now();
+                            crate::nat::hello(&mut hello_sealer, &socket, address);
                         }
                     }
                     None => stats.rejected += 1,

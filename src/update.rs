@@ -338,6 +338,10 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 
 impl Http {
     fn get(host: &str, path: &str, headers: &str) -> Result<Self> {
+        Self::get_on(host, 443, path, headers)
+    }
+
+    fn get_on(host: &str, port: u16, path: &str, headers: &str) -> Result<Self> {
         unsafe {
             let session = Internet::handle(WinHttpOpen(
                 wide(format!("PaceCast/{VERSION}")).as_ptr(),
@@ -348,7 +352,7 @@ impl Http {
             ))?;
             WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000);
             let connection =
-                Internet::handle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
+                Internet::handle(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
             let request = Internet::handle(WinHttpOpenRequest(
                 connection.0,
                 null(),
@@ -426,6 +430,13 @@ impl Http {
             output.extend_from_slice(&chunk[..read as usize]);
         }
     }
+}
+
+/// Короткий HTTPS GET для сервісу обміну адресами.
+pub fn fetch_text(host: &str, port: u16, path: &str) -> Result<(u32, String)> {
+    let mut http = Http::get_on(host, port, path, "")?;
+    let body = http.read(4096, || false)?.unwrap_or_default();
+    Ok((http.status, String::from_utf8_lossy(&body).into_owned()))
 }
 
 fn local_file(parent: &Path, token: &str, suffix: &str) -> PathBuf {

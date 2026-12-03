@@ -5,6 +5,7 @@ mod crop;
 mod diagnostics;
 mod fec;
 mod media;
+mod nat;
 mod ui;
 mod update;
 mod wire;

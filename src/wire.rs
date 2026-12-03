@@ -11,6 +11,7 @@ pub const DEFAULT_PORT: u16 = 46040;
 pub const VIDEO: u8 = 1;
 pub const AUDIO: u8 = 2;
 pub const FEC: u8 = 3;
+pub const HELLO: u8 = 4;
 pub const MAX_PAYLOAD: usize = 1150;
 pub const MAX_PACKET: usize = 27 + MAX_PAYLOAD + 16;
 const MAGIC: &[u8; 4] = b"PCE1";
@@ -65,6 +66,20 @@ pub fn default_address() -> String {
         .unwrap_or_else(|_| "127.0.0.1".into())
 }
 
+pub fn sender_socket() -> io::Result<UdpSocket> {
+    UdpSocket::bind("0.0.0.0:0")
+}
+
+/// Ідентифікатор кімнати для обміну адресами; ключ шифрування з нього отримати неможливо.
+pub fn room(secret: &Secret) -> String {
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), b"pacecast-room")
+        .as_ref()[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[allow(dead_code)]
 pub fn sender(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(address)?;
@@ -120,6 +135,18 @@ impl Sealer {
     }
 
     pub fn send(&mut self, socket: &UdpSocket, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
+        self.seal(prefix, payload)?;
+        socket.send(&self.packet)?;
+        Ok(())
+    }
+
+    pub fn send_to(&mut self, socket: &UdpSocket, target: SocketAddr, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
+        self.seal(prefix, payload)?;
+        socket.send_to(&self.packet, target)?;
+        Ok(())
+    }
+
+    fn seal(&mut self, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
         self.counter += 1;
         self.packet.clear();
         self.packet.extend_from_slice(MAGIC);
@@ -138,7 +165,6 @@ impl Sealer {
             )
             .map_err(|_| io::Error::other("Помилка шифрування"))?;
         self.packet.extend_from_slice(tag.as_ref());
-        socket.send(&self.packet)?;
         Ok(())
     }
 }
@@ -152,14 +178,14 @@ pub fn packet_id(packet: &[u8]) -> Option<StreamId> {
 
 pub struct Opener {
     key: aead::LessSafeKey,
-    windows: [(u64, u64); 3],
+    windows: [(u64, u64); 4],
 }
 
 impl Opener {
     pub fn new(secret: &Secret, id: &StreamId) -> Self {
         Self {
             key: traffic_key(secret, id),
-            windows: [(0, 0); 3],
+            windows: [(0, 0); 4],
         }
     }
 
@@ -170,6 +196,7 @@ impl Opener {
             VIDEO => 0,
             AUDIO => 1,
             FEC => 2,
+            HELLO => 3,
             _ => return None,
         };
         let counter = u64::from_be_bytes(header[19..27].try_into().ok()?);
