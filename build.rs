@@ -7,6 +7,8 @@ use std::{
 fn main() -> io::Result<()> {
     const ICON: &str = "assets/pacecast.ico";
     println!("cargo:rerun-if-changed={ICON}");
+    println!("cargo:rerun-if-env-changed=PACECAST_FFMPEG");
+    println!("cargo:rustc-check-cfg=cfg(embedded_ffmpeg)");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
@@ -14,6 +16,13 @@ fn main() -> io::Result<()> {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
     let icon = output.join("pacecast.ico");
     fs::copy(ICON, &icon)?;
+    if let Some(ffmpeg) = env::var_os("PACECAST_FFMPEG") {
+        let raw = fs::read(&ffmpeg)?;
+        let mut packed = (raw.len() as u64).to_le_bytes().to_vec();
+        packed.extend(miniz_oxide::deflate::compress_to_vec(&raw, 6));
+        fs::write(output.join("ffmpeg.bin"), packed)?;
+        println!("cargo:rustc-cfg=embedded_ffmpeg");
+    }
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
         return compile_gnu(&output);
     }

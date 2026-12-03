@@ -13,6 +13,13 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Download FFmpeg to embed
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/8.1/ffmpeg-8.1-full_build.zip' -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
+          $exe = Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          "PACECAST_FFMPEG=$($exe.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Verify release tag and test
         shell: pwsh
         run: |

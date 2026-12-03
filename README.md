@@ -47,3 +47,7 @@ powershell -ExecutionPolicy Bypass -File tools/package.ps1
 Стрімер і глядач самі визначають публічні UDP-адреси через STUN, обмінюються ними через сервіс 	ools/rendezvous/server.py (відео через нього не йде) і одночасно пробивають NAT. Якщо глядач у тій самій мережі чи в Tailscale, використовується пряма адреса із запрошення. Не працює на симетричному NAT та CGNAT мобільних операторів.
 
 Сервіс: `python3 tools/rendezvous/server.py 8093` (слухає 127.0.0.1), назовні: `tailscale funnel --bg --https=10000 --set-path=/pacecast http://127.0.0.1:8093`.
+
+## Один exe
+
+Релізний PaceCast.exe містить вбудований FFmpeg 8.1 (стиснений); при першому запуску він розпаковується в %LOCALAPPDATA%\PaceCast. Окремо нічого встановлювати не треба. Для власної збірки з вбудованим FFmpeg задайте PACECAST_FFMPEG зі шляхом до fmpeg.exe.

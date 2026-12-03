@@ -433,11 +433,45 @@ impl Drop for Session {
     }
 }
 
+#[cfg(embedded_ffmpeg)]
+static EMBEDDED_FFMPEG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ffmpeg.bin"));
+
+/// FFmpeg, вбудований у PaceCast.exe: розпаковується один раз у %LOCALAPPDATA%\PaceCast.
+fn embedded_ffmpeg() -> Option<std::path::PathBuf> {
+    #[cfg(embedded_ffmpeg)]
+    {
+        use std::sync::OnceLock;
+        static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        return PATH
+            .get_or_init(|| {
+                let directory = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                    .join("PaceCast");
+                std::fs::create_dir_all(&directory).ok()?;
+                let size = u64::from_le_bytes(EMBEDDED_FFMPEG[..8].try_into().ok()?);
+                let target = directory.join(format!("ffmpeg-{size}.exe"));
+                let ready = std::fs::metadata(&target).is_ok_and(|meta| meta.len() == size);
+                if !ready {
+                    let temporary = directory.join(format!("ffmpeg-{}.tmp", std::process::id()));
+                    let raw = miniz_oxide::inflate::decompress_to_vec(&EMBEDDED_FFMPEG[8..]).ok()?;
+                    std::fs::write(&temporary, raw).ok()?;
+                    if std::fs::rename(&temporary, &target).is_err() {
+                        let _ = std::fs::remove_file(&temporary);
+                    }
+                }
+                target.is_file().then_some(target)
+            })
+            .clone();
+    }
+    #[cfg(not(embedded_ffmpeg))]
+    None
+}
+
 fn ffmpeg() -> Command {
     let executable = std::env::current_exe()
         .ok()
         .map(|path| path.with_file_name("ffmpeg.exe"))
         .filter(|path| path.is_file())
+        .or_else(embedded_ffmpeg)
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA")
                 .map(std::path::PathBuf::from)
@@ -1516,6 +1550,24 @@ pub fn start_receiver(
 mod tests {
     use super::*;
 
+    #[cfg(embedded_ffmpeg)]
+    #[test]
+    fn embedded_ffmpeg_extracts_and_has_required_codecs() {
+        let path = embedded_ffmpeg().expect("embedded FFmpeg must extract");
+        let run = |arg: &str| {
+            let output = Command::new(&path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg(arg)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        assert!(run("-filters").contains("gfxcapture"));
+        let encoders = run("-encoders");
+        assert!(encoders.contains("libx264"));
+        assert!(encoders.contains("h264_nvenc"));
+    }
     #[test]
     fn adaptive_rate_follows_desktop_refresh_and_leaves_room_for_faster_games() {
         let mut source = Source {
