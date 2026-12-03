@@ -855,6 +855,7 @@ pub fn start_sender(
                 &state,
                 &socket,
                 wire::Sealer::new(&secret, id, wire::VIDEO),
+                wire::Sealer::new(&secret, id, wire::FEC),
                 &screen,
             );
             state.stop();
@@ -914,7 +915,13 @@ impl SendStats {
     }
 }
 
-fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, screen: &Source) {
+fn send_video(
+    state: &State,
+    socket: &UdpSocket,
+    mut sealer: wire::Sealer,
+    mut fec_sealer: wire::Sealer,
+    screen: &Source,
+) {
     let session = state.log_id;
     let mut epoch = 0u32;
     let modes = modes(screen);
@@ -959,6 +966,7 @@ fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, scree
                     let mut buffer = [0; 8 * BATCH + TS];
                     let mut pending = 0;
                     let mut stats = SendStats::new();
+                    let mut fec = crate::fec::Encoder::new();
                     loop {
                         let size = match source.read(&mut buffer[pending..]) {
                             Ok(size) => size,
@@ -1000,7 +1008,14 @@ fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, scree
                             ));
                         }
                         for chunk in buffer[..complete].chunks(BATCH) {
+                            let counter = sealer.next_counter();
                             stats.send(&mut sealer, socket, &meta, chunk);
+                            if let Some(parity) = fec.add(counter, &[&meta, chunk]) {
+                                stats.send(&mut fec_sealer, socket, &[], &parity);
+                            }
+                        }
+                        if let Some(parity) = fec.flush() {
+                            stats.send(&mut fec_sealer, socket, &[], &parity);
                         }
                         if stats.since.elapsed() >= STATS_INTERVAL {
                             stats.report(session, epoch, "video.send");
@@ -1271,6 +1286,8 @@ pub fn start_receiver(
             let mut packet = [0; wire::MAX_PACKET + 1];
             let mut peer = None::<(SocketAddr, wire::StreamId, wire::Opener, Instant)>;
             let mut decoder = None::<VideoDecoder>;
+            let mut reasm = crate::fec::Reassembler::new();
+            let mut ready: Vec<Vec<u8>> = Vec::new();
             let mut old_ids = Vec::new();
             let mut checked_decoder = Instant::now();
             let started = Instant::now();
@@ -1290,12 +1307,81 @@ pub fn start_receiver(
             };
             while state.running.load(Relaxed) {
                 if period.elapsed() >= STATS_INTERVAL {
+                    let (recovered, lost, late) = reasm.take_counts();
+                    diagnostics::info!("receiver.fec", "session={session} recovered={recovered} lost={lost} late={late}");
                     report(
                         &mut stats,
                         period.elapsed(),
                         peer.as_ref().map(|(_, _, _, seen)| seen.elapsed()),
                     );
                     period = Instant::now();
+                }
+                reasm.tick(&mut ready);
+                for data in std::mem::take(&mut ready) {
+                    let data = &data[..];
+                            let Some(format) = Format::read(data) else {
+                                stats.invalid += 1;
+                                continue;
+                            };
+                            let data = &data[META..];
+                            if data.is_empty() || data.len() > BATCH || data.len() % TS != 0 {
+                                stats.invalid += 1;
+                                continue;
+                            }
+                            stats.video += 1;
+                            let check_process = checked_decoder.elapsed() > Duration::from_millis(250);
+                            if check_process {
+                                checked_decoder = Instant::now();
+                            }
+                            let restart = decoder.as_mut().is_none_or(|current| {
+                                if current.format != format {
+                                    diagnostics::info!("decoder.restart", "session={session} epoch={} reason=format_changed", format.epoch);
+                                    return true;
+                                }
+                                if check_process {
+                                    match current.child.try_wait() {
+                                        Ok(Some(status)) => {
+                                            diagnostics::warn!("decoder.restart", "session={session} epoch={} reason=process_exited {status}", format.epoch);
+                                            return true;
+                                        }
+                                        Err(error) => diagnostics::warn!("decoder.process_status", "session={session} epoch={} {error}", format.epoch),
+                                        Ok(None) => {}
+                                    }
+                                }
+                                false
+                            });
+                            if restart {
+                                decoder = None;
+                                match VideoDecoder::spawn(
+                                    session,
+                                    format,
+                                    Arc::clone(&frames),
+                                    Arc::clone(&notify),
+                                ) {
+                                    Ok(video) => {
+                                        decoder = Some(video);
+                                        state.set_status(format!(
+                                            "Приймаю {}×{} від {}",
+                                            format.width,
+                                            format.height,
+                                            peer.as_ref().map_or_else(String::new, |peer| peer.0.ip().to_string())
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        diagnostics::error!(
+                                            "decoder.spawn",
+                                            "session={session} epoch={} {err}",
+                                            format.epoch
+                                        );
+                                        state
+                                            .set_status(format!("Не вдалося запустити декодер. {err}"));
+                                        break;
+                                    }
+                                }
+                            }
+                            if !decoder.as_ref().unwrap().submit(data) {
+                                stats.video_dropped += 1;
+                            }
                 }
                 let (len, address) = match socket.recv_from(&mut packet) {
                     Ok(result) => result,
@@ -1356,76 +1442,16 @@ pub fn start_receiver(
                         );
                         peer = Some((address, id, opener, Instant::now()));
                         decoder = None;
+                        reasm = crate::fec::Reassembler::new();
                     }
                     decoded
                 };
                 match decoded {
-                    Some((wire::VIDEO, data)) => {
-                        let Some(format) = Format::read(data) else {
-                            stats.invalid += 1;
-                            continue;
-                        };
-                        let data = &data[META..];
-                        if data.is_empty() || data.len() > BATCH || data.len() % TS != 0 {
-                            stats.invalid += 1;
-                            continue;
-                        }
-                        stats.video += 1;
-                        let check_process = checked_decoder.elapsed() > Duration::from_millis(250);
-                        if check_process {
-                            checked_decoder = Instant::now();
-                        }
-                        let restart = decoder.as_mut().is_none_or(|current| {
-                            if current.format != format {
-                                diagnostics::info!("decoder.restart", "session={session} epoch={} reason=format_changed", format.epoch);
-                                return true;
-                            }
-                            if check_process {
-                                match current.child.try_wait() {
-                                    Ok(Some(status)) => {
-                                        diagnostics::warn!("decoder.restart", "session={session} epoch={} reason=process_exited {status}", format.epoch);
-                                        return true;
-                                    }
-                                    Err(error) => diagnostics::warn!("decoder.process_status", "session={session} epoch={} {error}", format.epoch),
-                                    Ok(None) => {}
-                                }
-                            }
-                            false
-                        });
-                        if restart {
-                            decoder = None;
-                            match VideoDecoder::spawn(
-                                session,
-                                format,
-                                Arc::clone(&frames),
-                                Arc::clone(&notify),
-                            ) {
-                                Ok(video) => {
-                                    decoder = Some(video);
-                                    state.set_status(format!(
-                                        "Приймаю {}×{} від {}",
-                                        format.width,
-                                        format.height,
-                                        address.ip()
-                                    ));
-                                }
-                                Err(err) => {
-                                    diagnostics::error!(
-                                        "decoder.spawn",
-                                        "session={session} epoch={} {err}",
-                                        format.epoch
-                                    );
-                                    state
-                                        .set_status(format!("Не вдалося запустити декодер. {err}"));
-                                    break;
-                                }
-                            }
-                        }
-                        if !decoder.as_ref().unwrap().submit(data) {
-                            stats.video_dropped += 1;
-                        }
+                    Some((wire::VIDEO, counter, data)) if data.len() <= META + BATCH => {
+                        reasm.push(counter, data, &mut ready);
                     }
-                    Some((wire::AUDIO, data)) if !data.is_empty() && data.len() <= 512 => {
+                    Some((wire::FEC, _, data)) => reasm.parity(data, &mut ready),
+                    Some((wire::AUDIO, _, data)) if !data.is_empty() && data.len() <= 512 => {
                         stats.audio += 1;
                         if send_audio.is_full() && recv_audio.try_recv().is_ok() {
                             stats.audio_dropped += 1;

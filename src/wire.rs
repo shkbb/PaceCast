@@ -10,6 +10,7 @@ use socket2::Socket;
 pub const DEFAULT_PORT: u16 = 46040;
 pub const VIDEO: u8 = 1;
 pub const AUDIO: u8 = 2;
+pub const FEC: u8 = 3;
 pub const MAX_PAYLOAD: usize = 1150;
 pub const MAX_PACKET: usize = 27 + MAX_PAYLOAD + 16;
 const MAGIC: &[u8; 4] = b"PCE1";
@@ -77,7 +78,7 @@ pub fn receiver(port: u16) -> io::Result<UdpSocket> {
     socket.set_recv_buffer_size(192 * 1024)?;
     socket.bind(&addr.into())?;
     let socket: UdpSocket = socket.into();
-    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    socket.set_read_timeout(Some(Duration::from_millis(2)))?;
     Ok(socket)
 }
 
@@ -114,6 +115,10 @@ impl Sealer {
         }
     }
 
+    pub fn next_counter(&self) -> u64 {
+        self.counter + 1
+    }
+
     pub fn send(&mut self, socket: &UdpSocket, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
         self.counter += 1;
         self.packet.clear();
@@ -147,38 +152,51 @@ pub fn packet_id(packet: &[u8]) -> Option<StreamId> {
 
 pub struct Opener {
     key: aead::LessSafeKey,
-    counters: [u64; 2],
+    windows: [(u64, u64); 3],
 }
 
 impl Opener {
     pub fn new(secret: &Secret, id: &StreamId) -> Self {
         Self {
             key: traffic_key(secret, id),
-            counters: [0; 2],
+            windows: [(0, 0); 3],
         }
     }
 
-    pub fn open<'a>(&mut self, packet: &'a mut [u8]) -> Option<(u8, &'a [u8])> {
+    pub fn open<'a>(&mut self, packet: &'a mut [u8]) -> Option<(u8, u64, &'a [u8])> {
         let (header, body) = packet.split_at_mut(HEADER);
         let lane = header[18];
         let index = match lane {
             VIDEO => 0,
             AUDIO => 1,
+            FEC => 2,
             _ => return None,
         };
         let counter = u64::from_be_bytes(header[19..27].try_into().ok()?);
-        if counter <= self.counters[index] {
+        let (last, mask) = self.windows[index];
+        if counter == 0 {
             return None;
+        }
+        if counter <= last {
+            let back = last - counter;
+            if back >= 64 || (mask >> back) & 1 == 1 {
+                return None;
+            }
         }
         let data = self
             .key
             .open_in_place(nonce(lane, counter), aead::Aad::from(header), body)
             .ok()?;
-        self.counters[index] = counter;
-        Some((lane, data))
+        self.windows[index] = if counter > last {
+            let shift = counter - last;
+            let shifted = if shift >= 64 { 0 } else { mask << shift };
+            (counter, shifted | 1)
+        } else {
+            (last, mask | (1 << (last - counter)))
+        };
+        Some((lane, counter, data))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,7 +224,7 @@ mod tests {
             .is_none());
         assert_eq!(
             opener.open(&mut packet[..size].to_vec()),
-            Some((VIDEO, &b"frametest"[..]))
+            Some((VIDEO, 1, &b"frametest"[..]))
         );
         assert!(opener.open(&mut packet[..size]).is_none());
     }

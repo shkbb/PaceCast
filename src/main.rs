@@ -3,6 +3,7 @@
 mod audio;
 mod crop;
 mod diagnostics;
+mod fec;
 mod media;
 mod ui;
 mod update;
