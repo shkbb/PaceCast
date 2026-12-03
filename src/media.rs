@@ -21,7 +21,9 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{audio, wire};
+use crate::{audio, diagnostics, wire};
+
+const STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Quality {
@@ -319,6 +321,7 @@ pub struct Frames {
     newest: Mutex<Option<Frame>>,
     spare: Mutex<Option<Vec<u8>>>,
     decoded: AtomicUsize,
+    taken: AtomicUsize,
 }
 
 pub struct Frame {
@@ -330,7 +333,11 @@ pub struct Frame {
 
 impl Frames {
     pub fn take(&self) -> Option<Frame> {
-        self.newest.lock().unwrap().take()
+        let frame = self.newest.lock().unwrap().take();
+        if frame.is_some() {
+            self.taken.fetch_add(1, Relaxed);
+        }
+        frame
     }
 
     pub fn recycle(&self, pixels: Vec<u8>) {
@@ -354,6 +361,7 @@ impl Frames {
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 pub struct State {
+    pub log_id: usize,
     pub running: AtomicBool,
     pub quality: AtomicUsize,
     pub broadcast_audio: AtomicBool,
@@ -363,8 +371,15 @@ pub struct State {
 }
 
 impl State {
-    fn new(quality: usize, broadcast_audio: bool, volume: u8, status: &str) -> Arc<Self> {
+    fn new(
+        log_id: usize,
+        quality: usize,
+        broadcast_audio: bool,
+        volume: u8,
+        status: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            log_id,
             running: true.into(),
             quality: quality.into(),
             broadcast_audio: broadcast_audio.into(),
@@ -378,7 +393,8 @@ impl State {
         *self.status.lock().unwrap() = message.into();
     }
 
-    fn audio_error(&self, error: anyhow::Error) {
+    fn audio_error(&self, stage: &str, error: anyhow::Error) {
+        diagnostics::error!(stage, "session={} {error:#}", self.log_id);
         *self.audio_status.lock().unwrap() = format!("Звук недоступний ({error})");
     }
 
@@ -453,7 +469,10 @@ pub fn check_ffmpeg() -> Result<()> {
         .output()
         .context("Потрібен FFmpeg. Додайте ffmpeg.exe поруч із PaceCast або в PATH")?;
     if !output.status.success() {
-        bail!("Не вдалося запустити FFmpeg");
+        bail!("Не вдалося запустити FFmpeg ({})", output.status);
+    }
+    if let Some(version) = String::from_utf8_lossy(&output.stdout).lines().next() {
+        diagnostics::info!("ffmpeg.probe", "{version}");
     }
     Ok(())
 }
@@ -742,17 +761,48 @@ const TS: usize = 188;
 const BATCH: usize = TS * 6;
 const META: usize = 8;
 
-fn drain_errors(child: &mut Child) -> JoinHandle<String> {
+fn drain_errors(
+    child: &mut Child,
+    session: usize,
+    epoch: u32,
+    stage: &'static str,
+) -> JoinHandle<String> {
     let err = child.stderr.take().unwrap();
     thread::spawn(move || {
         let mut last = String::new();
+        let mut period = Instant::now();
+        let mut lines = 0u32;
+        let mut suppressed = 0u32;
         for line in BufReader::new(err)
             .lines()
             .map_while(std::result::Result::ok)
         {
             if !line.trim().is_empty() {
+                if period.elapsed() >= STATS_INTERVAL {
+                    if suppressed != 0 {
+                        diagnostics::warn!(
+                            stage,
+                            "session={session} epoch={epoch} suppressed={suppressed}"
+                        );
+                    }
+                    period = Instant::now();
+                    lines = 0;
+                    suppressed = 0;
+                }
+                if lines < 8 {
+                    diagnostics::warn!(stage, "session={session} epoch={epoch} {line}");
+                    lines += 1;
+                } else {
+                    suppressed = suppressed.saturating_add(1);
+                }
                 last = line;
             }
+        }
+        if suppressed != 0 {
+            diagnostics::warn!(
+                stage,
+                "session={session} epoch={epoch} suppressed={suppressed}"
+            );
         }
         last
     })
@@ -765,11 +815,20 @@ pub fn start_sender(
     quality: usize,
     audio_on: bool,
 ) -> Result<Session> {
-    check_ffmpeg()?;
-    screen.validate()?;
-    let socket = Arc::new(wire::sender(destination)?);
+    let session = diagnostics::next_session();
+    let source = match screen.target {
+        Target::Display(_) => "monitor",
+        Target::Desktop => "all-monitors",
+        Target::Window(..) => "window",
+    };
+    let (width, height) = screen.size();
+    diagnostics::info!("sender.start", "session={session} source={source} source_size={width}x{height} refresh_hz={} audio={audio_on} udp_port={}", screen.refresh, destination.port());
+    check_ffmpeg().context("Перевірка FFmpeg для трансляції")?;
+    screen.validate().context("Перевірка джерела захоплення")?;
+    let socket =
+        Arc::new(wire::sender(destination).context("Не вдалося налаштувати UDP для трансляції")?);
     let id = wire::random()?;
-    let state = State::new(quality, audio_on, 100, "Запускаю захоплення…");
+    let state = State::new(session, quality, audio_on, 100, "Запускаю захоплення…");
     let worker = thread::spawn({
         let state = Arc::clone(&state);
         move || {
@@ -778,13 +837,18 @@ pub fn start_sender(
                 let socket = Arc::clone(&socket);
                 move || {
                     let mut sealer = wire::Sealer::new(&secret, id, wire::AUDIO);
+                    let mut stats = SendStats::new();
                     if let Err(error) =
-                        audio::capture(&state.running, &state.broadcast_audio, |bytes| {
-                            let _ = sealer.send(&socket, &[], bytes);
+                        audio::capture(session, &state.running, &state.broadcast_audio, |bytes| {
+                            stats.send(&mut sealer, &socket, &[], bytes);
+                            if stats.since.elapsed() >= STATS_INTERVAL {
+                                stats.report(session, 0, "audio.send");
+                            }
                         })
                     {
-                        state.audio_error(error);
+                        state.audio_error("audio.capture", error);
                     }
+                    stats.report(session, 0, "audio.send");
                 }
             });
             send_video(
@@ -795,6 +859,7 @@ pub fn start_sender(
             );
             state.stop();
             let _ = audio.join();
+            diagnostics::info!("sender.stop", "session={session}");
         }
     });
     Ok(Session {
@@ -803,7 +868,54 @@ pub fn start_sender(
     })
 }
 
+struct SendStats {
+    since: Instant,
+    packets: u64,
+    bytes: u64,
+    failures: u64,
+    last_error: Option<io::Error>,
+}
+
+impl SendStats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            packets: 0,
+            bytes: 0,
+            failures: 0,
+            last_error: None,
+        }
+    }
+
+    fn send(&mut self, sealer: &mut wire::Sealer, socket: &UdpSocket, prefix: &[u8], data: &[u8]) {
+        match sealer.send(socket, prefix, data) {
+            Ok(()) => {
+                self.packets += 1;
+                self.bytes += data.len() as u64;
+            }
+            Err(error) => {
+                self.failures += 1;
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    fn report(&mut self, session: usize, epoch: u32, stage: &str) {
+        if self.packets != 0 || self.failures != 0 {
+            diagnostics::info!(stage, "session={session} epoch={epoch} interval_ms={} packets={} payload_bytes={} udp_errors={}", self.since.elapsed().as_millis(), self.packets, self.bytes, self.failures);
+        }
+        if let Some(error) = &self.last_error {
+            diagnostics::warn!(
+                stage,
+                "session={session} epoch={epoch} last_udp_error={error}"
+            );
+        }
+        *self = Self::new();
+    }
+}
+
 fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, screen: &Source) {
+    let session = state.log_id;
     let mut epoch = 0u32;
     let modes = modes(screen);
     let mut preferred = 0;
@@ -818,31 +930,46 @@ fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, scree
                 return;
             }
             if let Err(error) = screen.validate() {
+                diagnostics::error!("capture.source", "session={session} {error:#}");
                 state.set_status(error.to_string());
                 return;
             }
             let mode = modes[index];
+            epoch += 1;
+            let ceiling = frame_ceiling(screen, mode.capture, quality, dims);
+            diagnostics::info!("capture.start", "session={session} epoch={epoch} backend={} encoder={} dimensions={}x{} adaptive={} fps_ceiling={ceiling} kbps={}", mode.capture.label(), mode.encoder.label(), dims.0, dims.1, quality.fps == 0, quality.bitrate(screen.refresh));
             let mut child = match encode(screen, mode, quality, dims).spawn() {
                 Ok(child) => child,
                 Err(err) => {
+                    diagnostics::warn!("capture.spawn", "session={session} epoch={epoch} {err}");
                     error = err.to_string();
                     continue;
                 }
             };
+            let started = Instant::now();
             let mut source = child.stdout.take().unwrap();
-            let errors = drain_errors(&mut child);
-            epoch += 1;
+            let errors = drain_errors(&mut child, session, epoch, "capture.ffmpeg");
             let mut meta = [0; META];
             meta[..4].copy_from_slice(&epoch.to_be_bytes());
             meta[4..6].copy_from_slice(&dims.0.to_be_bytes());
             meta[6..8].copy_from_slice(&dims.1.to_be_bytes());
-            let started = Instant::now();
             let seen = AtomicBool::new(false);
-            thread::scope(|scope| {
+            let stopped = thread::scope(|scope| {
                 scope.spawn(|| {
                     let mut buffer = [0; 8 * BATCH + TS];
                     let mut pending = 0;
-                    while let Ok(size) = source.read(&mut buffer[pending..]) {
+                    let mut stats = SendStats::new();
+                    loop {
+                        let size = match source.read(&mut buffer[pending..]) {
+                            Ok(size) => size,
+                            Err(err) => {
+                                diagnostics::warn!(
+                                    "capture.pipe",
+                                    "session={session} epoch={epoch} {err}"
+                                );
+                                break;
+                            }
+                        };
                         if size == 0
                             || !state.running.load(Relaxed)
                             || state.quality.load(Relaxed) != selected
@@ -852,6 +979,11 @@ fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, scree
                         let total = pending + size;
                         let complete = total / TS * TS;
                         if complete > 0 && !seen.swap(true, Relaxed) {
+                            diagnostics::info!(
+                                "capture.first_output",
+                                "session={session} epoch={epoch} startup_ms={}",
+                                started.elapsed().as_millis()
+                            );
                             let capture = mode.capture.label();
                             let fps = frame_ceiling(screen, mode.capture, quality, dims);
                             let rate = if quality.fps == 0 && !matches!(mode.capture, Capture::Gdi)
@@ -868,24 +1000,42 @@ fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, scree
                             ));
                         }
                         for chunk in buffer[..complete].chunks(BATCH) {
-                            let _ = sealer.send(socket, &meta, chunk);
+                            stats.send(&mut sealer, socket, &meta, chunk);
+                        }
+                        if stats.since.elapsed() >= STATS_INTERVAL {
+                            stats.report(session, epoch, "video.send");
                         }
                         buffer.copy_within(complete..total, 0);
                         pending = total - complete;
                     }
+                    stats.report(session, epoch, "video.send");
                 });
-                while state.running.load(Relaxed) && state.quality.load(Relaxed) == selected {
-                    if child.try_wait().ok().flatten().is_some()
-                        || (!seen.load(Relaxed) && started.elapsed() > Duration::from_secs(3))
-                    {
-                        break;
+                let reason = loop {
+                    if !state.running.load(Relaxed) {
+                        break "session_stopped".into();
+                    }
+                    if state.quality.load(Relaxed) != selected {
+                        break "quality_changed".into();
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => break format!("process_exited ({status})"),
+                        Err(error) => break format!("process_status_failed ({error})"),
+                        Ok(None) => {}
+                    }
+                    if !seen.load(Relaxed) && started.elapsed() > Duration::from_secs(3) {
+                        break "no_encoded_output_in_3s".into();
                     }
                     thread::sleep(Duration::from_millis(16));
-                }
+                };
                 let _ = child.kill();
                 let _ = child.wait();
+                reason
             });
             error = errors.join().unwrap_or_default();
+            diagnostics::info!(
+                "capture.stop",
+                "session={session} epoch={epoch} reason={stopped}"
+            );
             if state.quality.load(Relaxed) != selected || !state.running.load(Relaxed) {
                 if seen.load(Relaxed) {
                     preferred = index;
@@ -895,6 +1045,10 @@ fn send_video(state: &State, socket: &UdpSocket, mut sealer: wire::Sealer, scree
             }
         }
         if !switched {
+            diagnostics::error!(
+                "capture.exhausted",
+                "session={session} all capture/encoder attempts failed"
+            );
             state.set_status(format!("Захоплення екрана перервано. {error}"));
             return;
         }
@@ -934,10 +1088,24 @@ struct VideoDecoder {
     input: Option<Sender<TsPacket>>,
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
+    errors: Option<JoinHandle<String>>,
 }
 
 impl VideoDecoder {
-    fn spawn(format: Format, frames: Arc<Frames>, notify: Notify) -> io::Result<Self> {
+    fn spawn(
+        session: usize,
+        format: Format,
+        frames: Arc<Frames>,
+        notify: Notify,
+    ) -> io::Result<Self> {
+        let epoch = format.epoch;
+        let started = Instant::now();
+        diagnostics::info!(
+            "decoder.start",
+            "session={session} epoch={epoch} dimensions={}x{}",
+            format.width,
+            format.height
+        );
         let mut child = ffmpeg()
             .args([
                 "-fflags",
@@ -974,14 +1142,18 @@ impl VideoDecoder {
                 "pipe:1",
             ])
             .stdin(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()?;
+        let errors = drain_errors(&mut child, session, epoch, "decoder.ffmpeg");
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let (input, video) = bounded::<TsPacket>(96);
         let writer = thread::spawn(move || {
             for (packet, len) in video {
-                if stdin.write_all(&packet[..len]).is_err() {
+                if let Err(error) = stdin.write_all(&packet[..len]) {
+                    diagnostics::info!(
+                        "decoder.input_closed",
+                        "session={session} epoch={epoch} {error}"
+                    );
                     break;
                 }
             }
@@ -989,9 +1161,14 @@ impl VideoDecoder {
         let reader = thread::spawn(move || {
             let size = usize::from(format.width) * usize::from(format.height) * 4;
             let mut pixels = Vec::new();
+            let mut first = true;
             loop {
                 pixels.resize(size, 0);
-                if stdout.read_exact(&mut pixels).is_err() {
+                if let Err(error) = stdout.read_exact(&mut pixels) {
+                    diagnostics::info!(
+                        "decoder.output_closed",
+                        "session={session} epoch={epoch} {error}"
+                    );
                     break;
                 }
                 let frame = Frame {
@@ -1001,6 +1178,14 @@ impl VideoDecoder {
                     received: Instant::now(),
                 };
                 let (wake, recycled) = frames.publish(frame);
+                if first {
+                    diagnostics::info!(
+                        "decoder.first_frame",
+                        "session={session} epoch={epoch} startup_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                    first = false;
+                }
                 pixels = recycled;
                 if wake {
                     notify();
@@ -1013,16 +1198,18 @@ impl VideoDecoder {
             input: Some(input),
             writer: Some(writer),
             reader: Some(reader),
+            errors: Some(errors),
         })
     }
 
-    fn submit(&self, data: &[u8]) {
-        if data.is_empty() || data.len() > BATCH || data.len() % TS != 0 {
-            return;
-        }
+    fn submit(&self, data: &[u8]) -> bool {
         let mut packet = [0; BATCH];
         packet[..data.len()].copy_from_slice(data);
-        let _ = self.input.as_ref().unwrap().try_send((packet, data.len()));
+        self.input
+            .as_ref()
+            .unwrap()
+            .try_send((packet, data.len()))
+            .is_ok()
     }
 }
 
@@ -1033,7 +1220,21 @@ impl Drop for VideoDecoder {
         let _ = self.child.wait();
         let _ = self.writer.take().unwrap().join();
         let _ = self.reader.take().unwrap().join();
+        let _ = self.errors.take().unwrap().join();
     }
+}
+
+#[derive(Default)]
+struct ReceiveStats {
+    packets: u64,
+    bytes: u64,
+    rejected: u64,
+    other_stream: u64,
+    invalid: u64,
+    video: u64,
+    audio: u64,
+    video_dropped: u64,
+    audio_dropped: u64,
 }
 
 pub fn start_receiver(
@@ -1043,9 +1244,15 @@ pub fn start_receiver(
     notify: Notify,
     volume: u8,
 ) -> Result<Session> {
-    check_ffmpeg()?;
+    let session = diagnostics::next_session();
+    diagnostics::info!(
+        "receiver.start",
+        "session={session} port={port} volume={volume}"
+    );
+    check_ffmpeg().context("Перевірка FFmpeg для перегляду")?;
     let socket = wire::receiver(port).context("Не вдалося відкрити UDP-порт")?;
-    let state = State::new(0, false, volume, "Чекаю на трансляцію…");
+    diagnostics::info!("receiver.bound", "session={session} port={port}");
+    let state = State::new(session, 0, false, volume, "Чекаю на трансляцію…");
     let worker = thread::spawn({
         let state = Arc::clone(&state);
         move || {
@@ -1054,8 +1261,10 @@ pub fn start_receiver(
                 let state = Arc::clone(&state);
                 let recv_audio = recv_audio.clone();
                 move || {
-                    if let Err(error) = audio::playback(&state.running, &state.volume, recv_audio) {
-                        state.audio_error(error);
+                    if let Err(error) =
+                        audio::playback(session, &state.running, &state.volume, recv_audio)
+                    {
+                        state.audio_error("audio.playback", error);
                     }
                 }
             });
@@ -1064,24 +1273,55 @@ pub fn start_receiver(
             let mut decoder = None::<VideoDecoder>;
             let mut old_ids = Vec::new();
             let mut checked_decoder = Instant::now();
+            let started = Instant::now();
+            let mut period = started;
+            let mut stats = ReceiveStats::default();
+            let mut previous_frames = (frames.decoded(), frames.taken.load(Relaxed));
+            let mut report = |stats: &mut ReceiveStats,
+                              interval: Duration,
+                              idle: Option<Duration>| {
+                let current = (frames.decoded(), frames.taken.load(Relaxed));
+                let idle_ms = idle.map_or(-1, |time| time.as_millis() as i64);
+                diagnostics::info!("receiver.stats", "session={session} interval_ms={} udp_packets={} udp_bytes={} invalid={} auth_or_replay_rejected={} other_stream={} video={} audio={} decoder_input_dropped={} audio_queue_dropped={} decoded_frames={} ui_frames={} idle_since_auth_ms={idle_ms}",
+                    interval.as_millis(), stats.packets, stats.bytes, stats.invalid, stats.rejected, stats.other_stream, stats.video, stats.audio, stats.video_dropped, stats.audio_dropped,
+                    current.0.saturating_sub(previous_frames.0), current.1.saturating_sub(previous_frames.1));
+                *stats = ReceiveStats::default();
+                previous_frames = current;
+            };
             while state.running.load(Relaxed) {
+                if period.elapsed() >= STATS_INTERVAL {
+                    report(
+                        &mut stats,
+                        period.elapsed(),
+                        peer.as_ref().map(|(_, _, _, seen)| seen.elapsed()),
+                    );
+                    period = Instant::now();
+                }
                 let (len, address) = match socket.recv_from(&mut packet) {
                     Ok(result) => result,
+                    Err(err) if err.raw_os_error() == Some(10040) => {
+                        stats.invalid += 1;
+                        continue;
+                    }
                     Err(err)
                         if matches!(
                             err.kind(),
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) || err.raw_os_error() == Some(10040) =>
+                        ) =>
                     {
                         continue
                     }
                     Err(err) => {
+                        diagnostics::error!("receiver.udp", "session={session} {err}");
                         state.set_status(format!("Помилка приймання. {err}"));
                         break;
                     }
                 };
+                stats.packets += 1;
+                stats.bytes += len as u64;
                 let bytes = &mut packet[..len];
                 let Some(id) = wire::packet_id(bytes) else {
+                    stats.invalid += 1;
                     continue;
                 };
                 let same_peer = peer
@@ -1100,6 +1340,7 @@ pub fn start_receiver(
                             seen.elapsed() < Duration::from_millis(750)
                         })
                     {
+                        stats.other_stream += 1;
                         continue;
                     }
                     let mut opener = wire::Opener::new(&secret, &id);
@@ -1108,6 +1349,11 @@ pub fn start_receiver(
                         if let Some((_, previous, _, _)) = peer.take() {
                             old_ids.push(previous);
                         }
+                        diagnostics::info!(
+                            "receiver.authenticated",
+                            "session={session} elapsed_ms={}",
+                            started.elapsed().as_millis()
+                        );
                         peer = Some((address, id, opener, Instant::now()));
                         decoder = None;
                     }
@@ -1116,20 +1362,40 @@ pub fn start_receiver(
                 match decoded {
                     Some((wire::VIDEO, data)) => {
                         let Some(format) = Format::read(data) else {
+                            stats.invalid += 1;
                             continue;
                         };
+                        let data = &data[META..];
+                        if data.is_empty() || data.len() > BATCH || data.len() % TS != 0 {
+                            stats.invalid += 1;
+                            continue;
+                        }
+                        stats.video += 1;
                         let check_process = checked_decoder.elapsed() > Duration::from_millis(250);
                         if check_process {
                             checked_decoder = Instant::now();
                         }
                         let restart = decoder.as_mut().is_none_or(|current| {
-                            current.format != format
-                                || (check_process
-                                    && current.child.try_wait().ok().flatten().is_some())
+                            if current.format != format {
+                                diagnostics::info!("decoder.restart", "session={session} epoch={} reason=format_changed", format.epoch);
+                                return true;
+                            }
+                            if check_process {
+                                match current.child.try_wait() {
+                                    Ok(Some(status)) => {
+                                        diagnostics::warn!("decoder.restart", "session={session} epoch={} reason=process_exited {status}", format.epoch);
+                                        return true;
+                                    }
+                                    Err(error) => diagnostics::warn!("decoder.process_status", "session={session} epoch={} {error}", format.epoch),
+                                    Ok(None) => {}
+                                }
+                            }
+                            false
                         });
                         if restart {
                             decoder = None;
                             match VideoDecoder::spawn(
+                                session,
                                 format,
                                 Arc::clone(&frames),
                                 Arc::clone(&notify),
@@ -1144,28 +1410,45 @@ pub fn start_receiver(
                                     ));
                                 }
                                 Err(err) => {
+                                    diagnostics::error!(
+                                        "decoder.spawn",
+                                        "session={session} epoch={} {err}",
+                                        format.epoch
+                                    );
                                     state
                                         .set_status(format!("Не вдалося запустити декодер. {err}"));
                                     break;
                                 }
                             }
                         }
-                        decoder.as_ref().unwrap().submit(&data[META..]);
+                        if !decoder.as_ref().unwrap().submit(data) {
+                            stats.video_dropped += 1;
+                        }
                     }
                     Some((wire::AUDIO, data)) if !data.is_empty() && data.len() <= 512 => {
-                        if send_audio.is_full() {
-                            let _ = recv_audio.try_recv();
+                        stats.audio += 1;
+                        if send_audio.is_full() && recv_audio.try_recv().is_ok() {
+                            stats.audio_dropped += 1;
                         }
                         let mut buffer = [0; 512];
                         buffer[..data.len()].copy_from_slice(data);
-                        let _ = send_audio.try_send((buffer, data.len()));
+                        if send_audio.try_send((buffer, data.len())).is_err() {
+                            stats.audio_dropped += 1;
+                        }
                     }
-                    _ => {}
+                    None => stats.rejected += 1,
+                    _ => stats.invalid += 1,
                 }
             }
             drop(decoder);
             state.stop();
             let _ = audio.join();
+            report(
+                &mut stats,
+                period.elapsed(),
+                peer.as_ref().map(|(_, _, _, seen)| seen.elapsed()),
+            );
+            diagnostics::info!("receiver.stop", "session={session}");
         }
     });
     Ok(Session {

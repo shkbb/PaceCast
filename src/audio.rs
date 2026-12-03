@@ -3,7 +3,7 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
 use opusic_sys::*;
 use windows::Win32::Foundation::HANDLE;
@@ -11,6 +11,8 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+use crate::diagnostics;
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
@@ -66,21 +68,30 @@ fn client(event: &Event, direction: u32) -> Result<IAudioClient> {
     };
     unsafe {
         let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                | direction,
-            200_000,
-            0,
-            &format,
-            None,
-        )?;
-        client.SetEventHandle(event.0)?;
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .context("WASAPI enumerate devices")?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .context("WASAPI default playback endpoint")?;
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .context("WASAPI activate endpoint")?;
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                    | direction,
+                200_000,
+                0,
+                &format,
+                None,
+            )
+            .context("WASAPI initialize stream")?;
+        client
+            .SetEventHandle(event.0)
+            .context("WASAPI set audio event")?;
         Ok(client)
     }
 }
@@ -100,6 +111,7 @@ impl Drop for Decoder {
 }
 
 pub fn capture(
+    session: usize,
     running: &AtomicBool,
     enabled: &AtomicBool,
     mut send: impl FnMut(&[u8]),
@@ -107,7 +119,8 @@ pub fn capture(
     let _com = Com::enter()?;
     let event = Event::new()?;
     let client = client(&event, AUDCLNT_STREAMFLAGS_LOOPBACK)?;
-    let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+    let capture: IAudioCaptureClient =
+        unsafe { client.GetService() }.context("WASAPI capture service")?;
     let mut error = 0;
     let raw = unsafe {
         opus_encoder_create(
@@ -118,17 +131,22 @@ pub fn capture(
         )
     };
     if raw.is_null() {
-        bail!("Opus {error}");
+        bail!("Opus create encoder: {error}");
     }
     let encoder = Encoder(raw);
     unsafe {
         opus_encoder_ctl(encoder.0, OPUS_SET_BITRATE_REQUEST, 96_000);
         opus_encoder_ctl(encoder.0, OPUS_SET_COMPLEXITY_REQUEST, 4);
-        client.Start()?;
+        client.Start().context("WASAPI start loopback capture")?;
     }
+    diagnostics::info!(
+        "audio.capture",
+        "session={session} wasapi_loopback_ready rate={SAMPLE_RATE} channels={CHANNELS}"
+    );
     let mut samples = [0i16; CHUNK];
     let mut filled = 0;
     let mut compressed = [0u8; 512];
+    let mut encode_errors = 0u64;
     while running.load(Relaxed) {
         if !event.ready() {
             continue;
@@ -168,6 +186,14 @@ pub fn capture(
                         };
                         if len > 0 {
                             send(&compressed[..len as usize]);
+                        } else if len < 0 {
+                            encode_errors += 1;
+                            if encode_errors == 1 {
+                                diagnostics::warn!(
+                                    "audio.capture",
+                                    "session={session} opus_encode_error={len}"
+                                );
+                            }
                         }
                         filled = 0;
                     }
@@ -177,10 +203,15 @@ pub fn capture(
         }
     }
     unsafe { client.Stop()? };
+    diagnostics::info!(
+        "audio.capture",
+        "session={session} stopped opus_errors={encode_errors}"
+    );
     Ok(())
 }
 
 pub fn playback(
+    session: usize,
     running: &AtomicBool,
     volume: &AtomicU8,
     incoming: Receiver<AudioPacket>,
@@ -188,12 +219,13 @@ pub fn playback(
     let _com = Com::enter()?;
     let event = Event::new()?;
     let client = client(&event, 0)?;
-    let render: IAudioRenderClient = unsafe { client.GetService()? };
+    let render: IAudioRenderClient =
+        unsafe { client.GetService() }.context("WASAPI playback service")?;
     let capacity = unsafe { client.GetBufferSize()? };
     let mut error = 0;
     let raw = unsafe { opus_decoder_create(SAMPLE_RATE as i32, CHANNELS as i32, &mut error) };
     if raw.is_null() {
-        bail!("Opus {error}");
+        bail!("Opus create decoder: {error}");
     }
     let decoder = Decoder(raw);
     let mut decoded = [0i16; MAX_DECODE * CHANNELS];
@@ -201,8 +233,12 @@ pub fn playback(
     unsafe {
         render.GetBuffer(capacity)?;
         render.ReleaseBuffer(capacity, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-        client.Start()?;
+        client.Start().context("WASAPI start playback")?;
     }
+    diagnostics::info!("audio.playback", "session={session} wasapi_ready rate={SAMPLE_RATE} channels={CHANNELS} buffer_frames={capacity}");
+    let mut decoded_packets = 0u64;
+    let mut decode_errors = 0u64;
+    let mut queue_dropped = 0u64;
     while running.load(Relaxed) {
         if !event.ready() {
             continue;
@@ -219,10 +255,26 @@ pub fn playback(
                 )
             };
             if frames == FRAME_SAMPLES as i32 {
+                decoded_packets += 1;
+                if decoded_packets == 1 {
+                    diagnostics::info!(
+                        "audio.playback",
+                        "session={session} first_opus_packet_decoded"
+                    );
+                }
                 if queue.len() + CHUNK > CHUNK * 3 {
                     queue.drain(..CHUNK.min(queue.len()));
+                    queue_dropped += 1;
                 }
                 queue.extend(&decoded[..CHUNK]);
+            } else {
+                decode_errors += 1;
+                if decode_errors == 1 {
+                    diagnostics::warn!(
+                        "audio.playback",
+                        "session={session} opus_decode_unexpected_frame_count={frames}"
+                    );
+                }
             }
         }
         let padding = unsafe { client.GetCurrentPadding()? };
@@ -250,5 +302,6 @@ pub fn playback(
         }
     }
     unsafe { client.Stop()? };
+    diagnostics::info!("audio.playback", "session={session} stopped decoded_packets={decoded_packets} opus_errors={decode_errors} render_queue_dropped={queue_dropped}");
     Ok(())
 }

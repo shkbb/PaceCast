@@ -19,6 +19,8 @@ use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW};
 
+use crate::diagnostics;
+
 const REPOSITORY: &str = "shkbb/PaceCast";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ASSET_NAME: &str = "PaceCast.exe";
@@ -62,6 +64,7 @@ impl Updater {
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_path_buf))
             else {
+                diagnostics::warn!("update.check", "executable directory unavailable");
                 *worker.status.lock().unwrap() = Status::Unavailable;
                 return;
             };
@@ -70,15 +73,24 @@ impl Updater {
                 .map(|value| value.trim().to_owned())
                 .unwrap_or_else(|_| REPOSITORY.to_owned());
             if !valid_repo(&repository) {
+                diagnostics::warn!("update.check", "invalid update repository configuration");
                 *worker.status.lock().unwrap() = Status::Unavailable;
                 return;
             }
             loop {
+                diagnostics::info!("update.check", "checking releases");
                 let found = check(&repository);
                 match found {
-                    Ok(Check::Missing) => *worker.status.lock().unwrap() = Status::NoRelease,
-                    Ok(Check::Current) => *worker.status.lock().unwrap() = Status::Current,
+                    Ok(Check::Missing) => {
+                        diagnostics::info!("update.check", "no release");
+                        *worker.status.lock().unwrap() = Status::NoRelease;
+                    }
+                    Ok(Check::Current) => {
+                        diagnostics::info!("update.check", "up to date");
+                        *worker.status.lock().unwrap() = Status::Current;
+                    }
                     Ok(Check::Available(asset)) => {
+                        diagnostics::info!("update.check", "available tag={}", asset.tag);
                         *worker.status.lock().unwrap() = Status::Waiting;
                         loop {
                             while worker.busy.load(Relaxed) {
@@ -86,18 +98,27 @@ impl Updater {
                             }
                             match download(&asset, &worker.busy) {
                                 Ok(Some(download)) => {
+                                    diagnostics::info!(
+                                        "update.download",
+                                        "verified tag={}",
+                                        download.tag
+                                    );
                                     *worker.status.lock().unwrap() = Status::Ready(download);
                                     return;
                                 }
                                 Ok(None) => thread::sleep(Duration::from_millis(500)),
-                                Err(_) => {
+                                Err(error) => {
+                                    diagnostics::warn!("update.download", "{error:#}");
                                     *worker.status.lock().unwrap() = Status::Unavailable;
                                     break;
                                 }
                             }
                         }
                     }
-                    Err(_) => *worker.status.lock().unwrap() = Status::Unavailable,
+                    Err(error) => {
+                        diagnostics::warn!("update.check", "{error:#}");
+                        *worker.status.lock().unwrap() = Status::Unavailable;
+                    }
                 }
                 thread::sleep(Duration::from_secs(6 * 3600));
                 *worker.status.lock().unwrap() = Status::Checking;
@@ -127,6 +148,7 @@ impl Updater {
             return Ok(());
         };
         drop(status);
+        diagnostics::info!("update.stage", "tag={}", update.tag);
         stage(update, &std::env::current_exe()?)
     }
 }
@@ -448,7 +470,7 @@ pub fn run_worker() -> bool {
     if args.next().as_deref() != Some(OsStr::new(WORKER_ARG)) {
         return false;
     }
-    let _ = (|| -> Result<()> {
+    let result = (|| -> Result<()> {
         let pid = args
             .next()
             .and_then(|value| value.into_string().ok())
@@ -514,6 +536,10 @@ pub fn run_worker() -> bool {
         }
         bail!("Інша копія PaceCast ще працює");
     })();
+    match result {
+        Ok(()) => diagnostics::info!("update.apply", "installed verified executable"),
+        Err(error) => diagnostics::error!("update.apply", "{error:#}"),
+    }
     true
 }
 

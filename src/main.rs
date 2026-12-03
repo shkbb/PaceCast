@@ -2,14 +2,24 @@
 
 mod audio;
 mod crop;
+mod diagnostics;
 mod media;
 mod ui;
 mod update;
 mod wire;
 
 fn main() {
-    if update::run_worker() {
-        return;
+    diagnostics::start();
+    diagnostics::info!(
+        "app",
+        "started version={} arch={} pid={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        std::process::id()
+    );
+    if !update::run_worker() {
+        ui::run();
     }
-    ui::run();
+    diagnostics::info!("app", "exiting");
+    diagnostics::finish();
 }

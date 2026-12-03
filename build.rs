@@ -1,0 +1,92 @@
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn main() -> io::Result<()> {
+    const ICON: &str = "assets/pacecast.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
+    }
+
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
+    let icon = output.join("pacecast.ico");
+    fs::copy(ICON, &icon)?;
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        return compile_gnu(&output);
+    }
+    winresource::WindowsResource::new()
+        .set("ProductName", "PaceCast")
+        .set("FileDescription", "PaceCast")
+        .set("OriginalFilename", "PaceCast.exe")
+        .set_icon(&icon.to_string_lossy())
+        .compile()
+}
+
+fn compile_gnu(output: &Path) -> io::Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    let file_version = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ",",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        ",",
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
+    fs::write(
+        output.join("pacecast.rc"),
+        format!(
+            r#"
+1 ICON "pacecast.ico"
+1 VERSIONINFO
+FILEVERSION {file_version},0
+PRODUCTVERSION {file_version},0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "PaceCast"
+            VALUE "FileVersion", "{version}"
+            VALUE "OriginalFilename", "PaceCast.exe"
+            VALUE "ProductName", "PaceCast"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#
+        ),
+    )?;
+
+    // MinGW's resource compiler accepts file names relative to this directory.
+    // Keep the repository path out of its command line so non-ASCII checkout paths work.
+    let compiler = env::var_os("WINDRES").unwrap_or_else(|| "windres".into());
+    let result = Command::new(compiler)
+        .current_dir(output)
+        .args([
+            "--target",
+            "pe-x86-64",
+            "pacecast.rc",
+            "pacecast-resource.o",
+        ])
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "windres exited with {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    println!(
+        "cargo:rustc-link-arg={}",
+        output.join("pacecast-resource.o").display()
+    );
+    Ok(())
+}

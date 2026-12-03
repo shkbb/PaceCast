@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="uk">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>PaceCast — макет</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --desktop: #101219;
+    --surface: #181c26;
+    --panel: #202635;
+    --field: #171c27;
+    --line: #3a455a;
+    --text: #eff2fa;
+    --muted: #acbad0;
+    --accent: #abbcff;
+    --on-accent: #192651;
+    --selected: #303e6b;
+    --danger: #ffb2b6;
+    font: 15px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --desktop: #e8ecf5;
+      --surface: #f5f7fc;
+      --panel: #fff;
+      --field: #f0f3f9;
+      --line: #c5cfdf;
+      --text: #1b253b;
+      --muted: #4e5e77;
+      --accent: #3254ba;
+      --on-accent: #fff;
+      --selected: #dce5ff;
+      --danger: #a22d39;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; padding: 32px 18px; background: var(--desktop); color: var(--text); }
+  main { width: min(100%, 852px); margin-inline: auto; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 25px; line-height: 1.12; letter-spacing: -.045em; font-weight: 700; }
+  h2 { font-size: 19px; line-height: 1.25; letter-spacing: -.025em; font-weight: 650; }
+  small, .hint { color: var(--muted); font-size: 13px; }
+  button, input, select { font: inherit; color: inherit; }
+  button, input, select, .segments label { min-width: 0; min-height: 38px; border-radius: 7px; }
+  button { cursor: pointer; font-weight: 600; padding: 7px 13px; border: 1px solid var(--line); background: var(--field); }
+  button:not(:disabled):hover { background: var(--selected); }
+  button:active:not(:disabled) { filter: brightness(.92); }
+  button:disabled { opacity: .55; cursor: default; }
+  :focus-visible, .segments input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 3px; }
+  input:not([type="checkbox"], [type="radio"], [type="range"]), select {
+    width: 100%; background: var(--field); border: 1px solid var(--line);
+    padding: 7px 9px;
+  }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  input[type="checkbox"], input[type="range"] { accent-color: var(--accent); min-height: auto; }
+  .primary { background: var(--accent); border-color: transparent; color: var(--on-accent); }
+  .primary:not(:disabled):hover { background: var(--accent); filter: brightness(1.08); }
+  .window { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+  .titlebar {
+    min-height: 66px; display: flex; align-items: center; gap: 11px;
+    padding: 13px 20px; border-bottom: 1px solid var(--line);
+  }
+  .mark { width: 29px; height: 28px; position: relative; color: var(--accent); flex: none; }
+  .mark::before, .mark::after {
+    content: ""; position: absolute; width: 19px; height: 15px;
+    border: 2px solid currentColor; border-radius: 4px;
+  }
+  .mark::before { top: 3px; right: 1px; opacity: .65; }
+  .mark::after { bottom: 3px; left: 1px; background: var(--surface); }
+  .version { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .workspace { padding: 16px; display: grid; gap: 14px; grid-template-columns: 1.22fr 1fr; }
+  .panel {
+    min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 17px; display: flex; flex-direction: column; gap: 13px;
+  }
+  .panel h2 { padding-bottom: 1px; }
+  .field { display: grid; min-width: 0; gap: 5px; }
+  .field > span, legend { color: var(--muted); font-size: 13px; font-weight: 600; }
+  fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+  legend { margin-bottom: 5px; padding: 0; }
+  .segments { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--field); }
+  .segments label { display: grid; position: relative; min-height: 32px; cursor: pointer; }
+  .segments input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .segments span { display: grid; place-items: center; border: 1px solid transparent; border-radius: 6px; text-align: center; padding: 3px 5px; }
+  .segments input:checked + span { background: var(--selected); border-color: var(--line); font-weight: 600; }
+  .quality, .network { display: grid; gap: 8px; }
+  .quality { grid-template-columns: 1fr 1.1fr 1.05fr; }
+  .network { grid-template-columns: minmax(0, 1fr) 88px; }
+  .sound { display: flex; min-height: 30px; gap: 7px; align-items: center; }
+  .sound input { margin: 0; width: 17px; height: 17px; }
+  .route {
+    min-height: 102px; padding: 12px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--field); display: grid; grid-template-columns: 33px minmax(0, 1fr);
+    gap: 10px; align-content: center;
+  }
+  .route-symbol {
+    width: 30px; height: 30px; display: grid; place-items: center; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 8px;
+  }
+  .route-symbol::after { content: ""; width: 15px; height: 9px; border: 1px solid currentColor; border-radius: 2px; }
+  .route[data-active="true"] .route-symbol { background: var(--selected); color: var(--accent); }
+  .route strong { display: block; font-size: 14px; margin-bottom: 2px; }
+  .action-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .panel-footer { display: grid; gap: 7px; margin-top: auto; padding-top: 11px; border-top: 1px solid var(--line); }
+  .feedback { color: var(--muted); font-size: 13px; min-height: 19px; }
+  .feedback[data-error="true"] { color: var(--danger); }
+  .footnote { padding: 9px 2px 0; }
+  dialog {
+    position: relative; inset: auto; margin: 16px auto 0;
+    width: min(610px, 100%); color: var(--text); padding: 0; overflow: hidden;
+  }
+  dialog .titlebar { min-height: 48px; padding: 7px 11px 7px 15px; }
+  dialog .titlebar strong { font-size: 14px; }
+  .close { margin-left: auto; padding-inline: 10px; min-height: 31px; }
+  .play-toolbar { padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .play-toolbar button, .play-toolbar select { width: auto; min-height: 34px; font-size: 13px; }
+  button[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
+  .video { background: #10131c; color: #eef2fa; min-height: 155px; aspect-ratio: 16/8; display: grid; place-items: center; padding: 14px; }
+  .video .hint { color: #bbc6d9; }
+  .video[data-live="true"] { background: repeating-linear-gradient(90deg, #273655 0 14%, #1d2840 14% 28%); }
+  .video[data-crop="true"] span {
+    display: grid; place-items: center; text-align: center; padding: 9px;
+    width: min(100%, 250px); min-height: 118px; border: 2px solid #becbff; border-radius: 2px;
+  }
+  .video[data-shape="1"] span, .video[data-shape="2"] span { width: min(100%, 118px); }
+  .video[data-crop="true"][data-shape="2"] span, .video[data-crop="true"][data-shape="3"] span { border-radius: 50%; }
+  .viewer-levels { display: flex; flex-wrap: wrap; gap: 10px 23px; padding: 10px 12px; border-top: 1px solid var(--line); }
+  .viewer-levels label { min-width: 0; flex: 1 1 175px; display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+  .viewer-levels input { width: 76px; margin-left: auto; }
+  @media (max-width: 710px) {
+    body { padding: 14px 10px; }
+    .workspace { grid-template-columns: 1fr; padding: 10px; gap: 10px; }
+  }
+  @media (max-width: 350px) { .quality { grid-template-columns: 1fr 1fr; } }
+  @media (forced-colors: active) {
+    .segments input:checked + span, button[aria-pressed="true"] { outline: 2px solid Highlight; }
+    .route-symbol, .mark { color: ButtonText; }
+    :focus-visible { outline-color: Highlight; }
+  }
+</style>
+<main>
+  <div class="window">
+    <header class="titlebar">
+      <span class="mark" aria-hidden="true"></span>
+      <h1>PaceCast</h1>
+      <small class="version">v0.2.0</small>
+    </header>
+    <div class="workspace">
+      <section class="panel" aria-labelledby="send-title">
+        <h2 id="send-title">Трансляція</h2>
+        <label class="field">
+          <span>Запрошення від глядача</span>
+          <input id="destination" placeholder="Вставте код запрошення" autocomplete="off" spellcheck="false">
+        </label>
+        <fieldset>
+          <legend>Джерело</legend>
+          <div class="segments">
+            <label><input type="radio" name="source" value="display" checked><span>Повний екран</span></label>
+            <label><input type="radio" name="source" value="window"><span>Обрати вікно</span></label>
+          </div>
+        </fieldset>
+        <select id="target" aria-label="Екран або вікно"></select>
+        <div class="quality">
+          <label class="field"><span>Роздільність</span><select><option>360p</option><option>540p</option><option>720p</option><option selected>1080p</option><option>1440p</option><option>4K</option></select></label>
+          <label class="field"><span>FPS</span><select id="fps"></select></label>
+          <label class="field"><span>Бітрейт</span><select id="rate"></select></label>
+        </div>
+        <label class="sound"><input type="checkbox" checked> Передавати системний звук</label>
+        <div class="panel-footer">
+          <div class="action-line"><button class="primary" id="send">Почати трансляцію</button></div>
+          <p class="feedback" id="send-status" role="status">Трансляція зупинена</p>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="watch-title">
+        <h2 id="watch-title">Перегляд</h2>
+        <div class="route" id="route" role="status">
+          <span class="route-symbol" aria-hidden="true"></span>
+          <div>
+            <strong id="route-title">Перегляд зупинено</strong>
+            <p class="hint" id="route-hint">Відкрийте перегляд і надішліть код тому, хто транслює.</p>
+          </div>
+        </div>
+        <div class="network">
+          <label class="field"><span>Ваша IP-адреса</span><input id="address" value="192.0.2.24" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>UDP-порт</span><input id="port" value="46040" inputmode="numeric" maxlength="5"></label>
+        </div>
+        <p class="hint">Для підключення через VPN вкажіть свою VPN-адресу.</p>
+        <label class="field" id="code-field" hidden>
+          <span>Ваш код запрошення</span>
+          <input id="code" readonly spellcheck="false">
+        </label>
+        <div class="panel-footer">
+          <div class="action-line">
+            <button class="primary" id="watch">Відкрити перегляд</button>
+            <button id="copy" disabled>Копіювати код</button>
+          </div>
+          <p class="feedback" id="watch-status" role="status"></p>
+        </div>
+      </section>
+    </div>
+  </div>
+  <small class="footnote">Інтерактивний макет. Передача імітується.</small>
+</main>
+<dialog class="window" id="viewer" aria-labelledby="viewer-title">
+  <header class="titlebar">
+    <strong id="viewer-title">PaceCast · Перегляд</strong>
+    <button class="close" aria-label="Закрити перегляд" id="close">✕</button>
+  </header>
+  <div class="play-toolbar">
+    <button id="pin" aria-pressed="false">Поверх вікон</button>
+    <button id="mute" aria-pressed="false">Вимкнути звук</button>
+    <button id="crop" aria-pressed="false">Кадрувати</button>
+    <select id="shape" aria-label="Форма кадрування">
+      <option>Прямокутник</option><option>Квадрат</option><option>Коло</option><option>Еліпс</option>
+    </select>
+    <button id="reset">Скинути</button>
+  </div>
+  <div class="video" id="video"><span id="video-status">Очікую трансляцію</span></div>
+  <div class="viewer-levels">
+    <label><span id="opacity-label">Непрозорість 100%</span><input id="opacity" type="range" min="25" max="100" value="100" aria-label="Непрозорість вікна"></label>
+    <label><span id="volume-label">Гучність 100%</span><input id="volume" type="range" min="0" max="100" value="100" aria-label="Гучність"></label>
+  </div>
+</dialog>
+<script>
+  const $ = id => document.getElementById(id);
+  const options = (id, values, selected) => {
+    $(id).replaceChildren(...values.map(value => new Option(value, value, false, value === selected)));
+  };
+  options("fps", ["30", "60", "90", "120", "144", "165", "180", "200", "240", "260", "300", "360", "Адаптивно"], "60");
+  options("rate", ["Авто", "1,5 Мбіт/с", ...[3, 5, 8, 12, 18, 25, 40, 60, 90].map(value => value + " Мбіт/с")], "Авто");
+  const targets = {
+    display: ["Монітор 1 · основний", "Монітор 2", "Усі монітори"],
+    window: ["Гра", "Браузер", "Редактор"],
+  };
+  options("target", targets.display, targets.display[0]);
+  document.querySelectorAll('input[name="source"]').forEach(input => input.onchange = () => {
+    options("target", targets[input.value], targets[input.value][0]);
+  });
+
+  let watching = false;
+  let sending = false;
+  const pressed = (id, value) => $(id).setAttribute("aria-pressed", value);
+  const isPressed = id => $(id).getAttribute("aria-pressed") === "true";
+  function syncPlayer() {
+    const live = watching && sending;
+    $("video").dataset.live = live;
+    $("video-status").textContent = live ? "Тестовий кадр" : "Очікую трансляцію";
+    $("route").dataset.active = watching;
+    $("route-title").textContent = live ? "Трансляція підключена" : watching ? "Очікую на друга" : "Перегляд зупинено";
+    $("route-hint").textContent = live ? "Відео відкрито в окремому вікні." : watching
+      ? "Надішліть код тому, хто транслює." : "Відкрийте перегляд і надішліть код тому, хто транслює.";
+  }
+  function stopWatching() {
+    watching = false;
+    if ($("viewer").open) $("viewer").close();
+    $("watch").textContent = "Відкрити перегляд";
+    $("copy").disabled = true;
+    $("port").disabled = false;
+    $("code-field").hidden = true;
+    $("watch-status").textContent = "";
+    syncPlayer();
+  }
+  function updateCode() {
+    $("code").value = $("address").value.trim() + ":" + $("port").value + "/demo-pacecast-code";
+  }
+  $("address").oninput = updateCode;
+  $("watch").onclick = () => {
+    if (watching) return stopWatching();
+    const port = $("port").value;
+    if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+      $("watch-status").dataset.error = "true";
+      $("watch-status").textContent = "Вкажіть UDP-порт від 1 до 65535.";
+      $("port").focus();
+      return;
+    }
+    watching = true;
+    updateCode();
+    $("code-field").hidden = false;
+    $("copy").disabled = false;
+    $("port").disabled = true;
+    $("watch-status").textContent = "";
+    $("watch-status").dataset.error = "false";
+    $("watch").textContent = "Зупинити перегляд";
+    $("viewer").show();
+    $("viewer").scrollIntoView({ block: "nearest" });
+    syncPlayer();
+  };
+  $("close").onclick = stopWatching;
+  $("viewer").addEventListener("close", () => { if (watching) stopWatching(); });
+  $("copy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($("code").value);
+      $("watch-status").textContent = "Код скопійовано";
+    } catch {
+      $("code").focus();
+      $("code").select();
+      $("watch-status").textContent = "Натисніть Ctrl+C, щоб скопіювати код.";
+    }
+  };
+  $("send").onclick = () => {
+    const valid = /^\S+:\d+\/[\w-]+$/.test($("destination").value.trim());
+    if (!sending && !valid) {
+      $("send-status").dataset.error = "true";
+      $("send-status").textContent = "Вставте повний код запрошення.";
+      $("destination").focus();
+      return;
+    }
+    sending = !sending;
+    $("send").textContent = sending ? "Зупинити трансляцію" : "Почати трансляцію";
+    $("send-status").dataset.error = "false";
+    $("send-status").textContent = sending ? "Передаю тестовий кадр" : "Трансляція зупинена";
+    syncPlayer();
+  };
+  $("pin").onclick = () => {
+    pressed("pin", !isPressed("pin"));
+    $("pin").textContent = isPressed("pin") ? "Закріплено" : "Поверх вікон";
+  };
+  function volume() {
+    $("mute").textContent = isPressed("mute") ? "Увімкнути звук" : "Вимкнути звук";
+    $("volume-label").textContent = "Гучність " + (isPressed("mute") ? 0 : $("volume").value) + "%";
+  }
+  $("mute").onclick = () => { pressed("mute", !isPressed("mute")); volume(); };
+  $("volume").oninput = () => { pressed("mute", false); volume(); };
+  $("opacity").oninput = () => {
+    $("opacity-label").textContent = "Непрозорість " + $("opacity").value + "%";
+    $("viewer").style.opacity = Number($("opacity").value) / 100;
+  };
+  function crop(active) {
+    pressed("crop", active);
+    $("video").dataset.crop = active;
+    $("video").dataset.shape = $("shape").selectedIndex;
+  }
+  $("crop").onclick = () => crop(!isPressed("crop"));
+  $("shape").onchange = () => crop(isPressed("crop"));
+  $("reset").onclick = () => crop(false);
+  syncPlayer();
+</script>
+</html>
