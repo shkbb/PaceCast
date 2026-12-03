@@ -91,16 +91,9 @@ fn parse_stun(packet: &[u8], transaction: &[u8]) -> Option<SocketAddr> {
     plain
 }
 
-include!(concat!(env!("OUT_DIR"), "/rendezvous_cfg.rs"));
-
-fn deobfuscate(mask: &[u8], enc: &[u8]) -> String {
-    let mask = std::hint::black_box(mask);
-    let enc = std::hint::black_box(enc);
-    let bytes: Vec<u8> = enc.iter().zip(mask).map(|(b, m)| b ^ m).collect();
-    String::from_utf8(bytes).unwrap_or_default()
-}
-
+#[derive(Clone)]
 struct Endpoint {
+    raw: String,
     host: String,
     port: u16,
     prefix: String,
@@ -109,7 +102,7 @@ struct Endpoint {
 
 fn parse_endpoint(raw: &str, token: String) -> Option<Endpoint> {
     let value = raw.trim().trim_start_matches("https://");
-    if value.is_empty() {
+    if value.is_empty() || value.len() > 200 || token.len() > 200 {
         return None;
     }
     let (authority, path) = value.find('/').map_or((value, ""), |at| value.split_at(at));
@@ -117,42 +110,86 @@ fn parse_endpoint(raw: &str, token: String) -> Option<Endpoint> {
         Some((host, port)) => (host, port.parse().ok()?),
         None => (authority, 443),
     };
-    if host.is_empty() || port == 0 {
+    if host.is_empty() || port == 0 || host.contains([' ', '\\', '\r', '\n']) {
         return None;
     }
+    let prefix = path.trim_end_matches('/').to_owned();
+    let canonical = if port == 443 {
+        format!("{host}{prefix}")
+    } else {
+        format!("{host}:{port}{prefix}")
+    };
     Some(Endpoint {
+        raw: canonical,
         host: host.to_owned(),
         port,
-        prefix: path.trim_end_matches('/').to_owned(),
+        prefix,
         token,
     })
 }
 
-/// Адреса сервісу обміну й токен обфусковані під час збірки (PACECAST_RENDEZVOUS, PACECAST_TOKEN)
-/// або можуть бути перевизначені файлом `rendezvous.txt` поруч із програмою (1-й рядок URL, 2-й токен).
-fn endpoint() -> Option<&'static Endpoint> {
+fn access_file() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("PaceCast")
+            .join("access.txt"),
+    )
+}
+
+fn parse_two_lines(content: &str) -> Option<Endpoint> {
+    let mut lines = content.lines().map(str::trim).filter(|line| !line.is_empty());
+    let url = lines.next()?;
+    let token = lines.next().unwrap_or_default().to_owned();
+    parse_endpoint(url, token)
+}
+
+fn endpoint_store() -> &'static Mutex<Option<Endpoint>> {
     use std::sync::OnceLock;
-    static CFG: OnceLock<Option<Endpoint>> = OnceLock::new();
-    CFG.get_or_init(|| {
-        if let Some(file) = std::env::current_exe()
+    static STORE: OnceLock<Mutex<Option<Endpoint>>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let loaded = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join("rendezvous.txt")))
             .and_then(|path| std::fs::read_to_string(path).ok())
-        {
-            let mut lines = file.lines().map(str::trim).filter(|line| !line.is_empty());
-            if let Some(url) = lines.next() {
-                let token = lines.next().unwrap_or_default().to_owned();
-                if let Some(cfg) = parse_endpoint(url, token) {
-                    return Some(cfg);
-                }
-            }
-        }
-        parse_endpoint(
-            &deobfuscate(RV_EP_MASK, RV_EP_ENC),
-            deobfuscate(RV_TK_MASK, RV_TK_ENC),
-        )
+            .and_then(|text| parse_two_lines(&text))
+            .or_else(|| {
+                access_file()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|text| parse_two_lines(&text))
+            });
+        Mutex::new(loaded)
     })
-    .as_ref()
+}
+
+fn endpoint() -> Option<Endpoint> {
+    endpoint_store().lock().unwrap().clone()
+}
+
+/// Кодує локальний ключ сервісу обміну в хвіст запрошення, щоб друг отримав доступ автоматично.
+pub fn encode_access_tag() -> Option<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let cfg = endpoint()?;
+    Some(URL_SAFE_NO_PAD.encode(format!("{}\n{}", cfg.raw, cfg.token)))
+}
+
+/// Імпортує й зберігає ключ сервісу обміну в `%LOCALAPPDATA%\PaceCast\access.txt` (переживає всі автооновлення).
+pub fn import_access_tag(encoded: &str) -> Result<()> {
+    use anyhow::{anyhow, Context};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded.trim())
+        .context("Некоректний ключ доступу")?;
+    let text = String::from_utf8(bytes).context("Некоректний формат ключа доступу")?;
+    let cfg = parse_two_lines(&text).ok_or_else(|| anyhow!("Некоректні параметри сервісу обміну"))?;
+    if let Some(path) = access_file() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, format!("{}\n{}\n", cfg.raw, cfg.token))
+            .context("Не вдалося зберегти ключ доступу")?;
+    }
+    *endpoint_store().lock().unwrap() = Some(cfg);
+    Ok(())
 }
 
 fn request(path: &str) -> Option<(u32, String)> {

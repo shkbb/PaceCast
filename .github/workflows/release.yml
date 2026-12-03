@@ -22,9 +22,6 @@ jobs:
           "PACECAST_FFMPEG=$($exe.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Verify release tag and test
         shell: pwsh
-        env:
-          PACECAST_RENDEZVOUS: ${{ secrets.PACECAST_RENDEZVOUS }}
-          PACECAST_TOKEN: ${{ secrets.PACECAST_TOKEN }}
         run: |
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object name -eq pacecast).version
@@ -32,9 +29,6 @@ jobs:
           cargo test --locked --release --target x86_64-pc-windows-msvc
       - name: Build and package
         shell: pwsh
-        env:
-          PACECAST_RENDEZVOUS: ${{ secrets.PACECAST_RENDEZVOUS }}
-          PACECAST_TOKEN: ${{ secrets.PACECAST_TOKEN }}
         run: |
           cargo build --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

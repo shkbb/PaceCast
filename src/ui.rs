@@ -399,7 +399,7 @@ impl App {
         };
         let empty = RECT::default();
         let destination_label = controls.label("Запрошення від глядача");
-        let destination = controls.edit("", 300, DESTINATION, 0);
+        let destination = controls.edit("", 512, DESTINATION, 0);
         let source_label = controls.label("Джерело");
         let source_mode = controls.segment("Повний екран", SOURCE_MODE, true);
         let source_window = controls.segment("Обрати вікно", SOURCE_WINDOW, false);
@@ -444,7 +444,7 @@ impl App {
         let port = controls.edit(&wire::DEFAULT_PORT.to_string(), 5, PORT, ES_NUMBER as u32);
         let vpn_hint = controls.text("Для підключення через VPN вкажіть свою VPN-адресу.", empty);
         let code_label = controls.label("Ваш код запрошення");
-        let code = controls.edit("", 300, CODE, ES_READONLY as u32);
+        let code = controls.edit("", 512, CODE, ES_READONLY as u32);
         ShowWindow(code_label, SW_HIDE);
         ShowWindow(code, SW_HIDE);
         let watch = controls.button("Відкрити перегляд", WATCH, empty);
@@ -665,7 +665,19 @@ impl App {
             EnableWindow(self.send, 0);
             return Ok(());
         }
-        let (address, key) = wire::parse_invite(&read(self.destination))?;
+        let raw_invite = read(self.destination);
+        if let Some(tag) = raw_invite.trim().strip_prefix("pckey:") {
+            crate::nat::import_access_tag(tag)?;
+            caption(self.destination, "");
+            self.send_error = false;
+            caption(
+                self.send_status,
+                "Ключ мережі збережено — доступ для перегляду й трансляції активний",
+            );
+            self.update_invitation();
+            return Ok(());
+        }
+        let (address, key) = wire::parse_invite(&raw_invite)?;
         let index = SendMessageW(self.monitor, CB_GETCURSEL, 0, 0) as usize;
         let selected = self.sources.get(index).context(if self.window_mode() {
             "Відкрийте потрібне вікно й виберіть його"

@@ -32,12 +32,20 @@ pub fn invite(address: &str, port: u16, secret: &Secret) -> String {
     } else {
         address.to_owned()
     };
-    format!("{host}:{port}/{}", URL_SAFE_NO_PAD.encode(secret))
+    let base = format!("{host}:{port}/{}", URL_SAFE_NO_PAD.encode(secret));
+    match crate::nat::encode_access_tag() {
+        Some(tag) => format!("{base}#{tag}"),
+        None => base,
+    }
 }
 
 pub fn parse_invite(value: &str) -> Result<(SocketAddr, Secret)> {
-    let (address, encoded) = value
-        .trim()
+    let trimmed = value.trim();
+    let (main, access) = match trimmed.split_once('#') {
+        Some((main, tag)) => (main, Some(tag)),
+        None => (trimmed, None),
+    };
+    let (address, encoded) = main
         .rsplit_once('/')
         .context("Вставте повне запрошення")?;
     let key: Secret = URL_SAFE_NO_PAD
@@ -52,6 +60,9 @@ pub fn parse_invite(value: &str) -> Result<(SocketAddr, Secret)> {
         .context("Запрошення має містити адресу IPv4")?;
     if endpoint.ip().is_unspecified() || endpoint.port() == 0 {
         bail!("Вкажіть доступну адресу й порт отримувача");
+    }
+    if let Some(tag) = access.filter(|tag| !tag.is_empty()) {
+        let _ = crate::nat::import_access_tag(tag);
     }
     Ok((endpoint, key))
 }

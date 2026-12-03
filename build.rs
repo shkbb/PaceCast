@@ -4,45 +4,13 @@ use std::{
     process::Command,
 };
 
-fn obfuscate(seed: u64, input: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut mask = Vec::with_capacity(input.len());
-    let mut encoded = Vec::with_capacity(input.len());
-    for &byte in input {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let key = (state >> 33) as u8;
-        mask.push(key);
-        encoded.push(byte ^ key);
-    }
-    (mask, encoded)
-}
-
-fn write_rendezvous_config(output: &Path) -> io::Result<()> {
-    let endpoint = env::var("PACECAST_RENDEZVOUS").unwrap_or_default();
-    let token = env::var("PACECAST_TOKEN").unwrap_or_default();
-    let (ep_mask, ep_enc) = obfuscate(0x5041_4345_4341_5354, endpoint.trim().as_bytes());
-    let (tk_mask, tk_enc) = obfuscate(0x5245_4E44_455A_5653, token.trim().as_bytes());
-    fs::write(
-        output.join("rendezvous_cfg.rs"),
-        format!(
-            "const RV_EP_MASK: &[u8] = &{ep_mask:?};\n\
-             const RV_EP_ENC: &[u8] = &{ep_enc:?};\n\
-             const RV_TK_MASK: &[u8] = &{tk_mask:?};\n\
-             const RV_TK_ENC: &[u8] = &{tk_enc:?};\n"
-        ),
-    )
-}
-
 fn main() -> io::Result<()> {
     const ICON: &str = "assets/pacecast.ico";
     println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-env-changed=PACECAST_FFMPEG");
-    println!("cargo:rerun-if-env-changed=PACECAST_RENDEZVOUS");
-    println!("cargo:rerun-if-env-changed=PACECAST_TOKEN");
     println!("cargo:rustc-check-cfg=cfg(embedded_ffmpeg)");
 
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
-    write_rendezvous_config(&output)?;
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
