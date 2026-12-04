@@ -869,13 +869,18 @@ pub fn start_sender(
     let worker = thread::spawn({
         let state = Arc::clone(&state);
         move || {
+            let connection_path;
             let socket = match crate::nat::connect_peer(
                 destination,
                 &secret,
                 &|| state.running.load(Relaxed),
                 &|message| state.set_status(message),
             ) {
-                Ok(socket) => Arc::new(socket),
+                Ok((socket, path)) => {
+                    diagnostics::info!("sender.path", "session={session} path={path}");
+                    connection_path = path;
+                    Arc::new(socket)
+                }
                 Err(error) => {
                     state.set_status(format!("Не вдалося налаштувати UDP для трансляції. {error}"));
                     return;
@@ -902,6 +907,7 @@ pub fn start_sender(
                 }
             });
             send_video(
+                connection_path,
                 &state,
                 &socket,
                 wire::Sealer::new(&secret, id, wire::VIDEO),
@@ -966,6 +972,7 @@ impl SendStats {
 }
 
 fn send_video(
+    path: &str,
     state: &State,
     socket: &UdpSocket,
     mut sealer: wire::Sealer,
@@ -1051,7 +1058,7 @@ fn send_video(
                                 format!("до {fps} FPS")
                             };
                             state.set_status(format!(
-                                "Передаю {}×{} · {rate} · {capture} + {}",
+                                "Передаю {}×{} · {rate} · {capture} + {} · {path}",
                                 dims.0,
                                 dims.1,
                                 mode.encoder.label()

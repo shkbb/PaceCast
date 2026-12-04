@@ -166,6 +166,12 @@ fn endpoint() -> Option<Endpoint> {
 }
 
 /// Кодує локальний ключ сервісу обміну в хвіст запрошення, щоб друг отримав доступ автоматично.
+/// Чи вже збережено ключ доступу до сервісу обміну.
+pub fn has_access() -> bool {
+    endpoint().is_some()
+}
+
+/// Кодує локальний ключ сервісу обміну в хвіст запрошення, щоб друг отримав доступ автоматично.
 pub fn encode_access_tag() -> Option<String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let cfg = endpoint()?;
@@ -265,7 +271,7 @@ pub fn connect_peer(
     secret: &wire::Secret,
     running: &dyn Fn() -> bool,
     status: &dyn Fn(String),
-) -> Result<UdpSocket> {
+) -> Result<(UdpSocket, &'static str)> {
     let socket = wire::sender_socket()?;
     status("Шукаю шлях до глядача…".into());
     let hello_id: wire::StreamId = wire::random()?;
@@ -312,14 +318,19 @@ pub fn connect_peer(
             socket.connect(source)?;
             socket.set_read_timeout(None)?;
             socket.set_nonblocking(true)?;
-            return Ok(socket);
+            let path = if source == direct {
+                "пряме з'єднання"
+            } else {
+                "пробиття NAT"
+            };
+            return Ok((socket, path));
         }
     }
     diagnostics::warn!("nat.fallback", "глядач не відповів, відправляю напряму на {direct}");
     socket.connect(direct)?;
     socket.set_read_timeout(None)?;
     socket.set_nonblocking(true)?;
-    Ok(socket)
+    Ok((socket, "запасний шлях без підтвердження"))
 }
 
 /// Перевіряє вхідний HELLO без зміни стану відеопотоку глядача.
@@ -393,7 +404,8 @@ mod tests {
                 }
             }
         });
-        let socket = connect_peer(direct, &secret, &|| true, &|_| {}).unwrap();
+        let (socket, path) = connect_peer(direct, &secret, &|| true, &|_| {}).unwrap();
+        assert_eq!(path, "пряме з'єднання");
         assert_eq!(socket.peer_addr().unwrap(), direct);
         stop.store(true, Relaxed);
         echo.join().unwrap();
